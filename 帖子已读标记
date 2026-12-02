@@ -1,82 +1,257 @@
 // ==UserScript==
 // @name         福利吧已读帖子标记（iOS Safari 专用）
 // @namespace    http://tampermonkey.net/
-// @version      0.5
-// @description  直接 JS 覆盖行内 color，适配 iOS Safari 冻结、异步翻页、新标签打开
-// @author       豆包
+// @version      1.0
+// @description  已读标题变灰+删除线。修复：1) 红色置顶帖不生效 2) 刷新后标记丢失。改用 localStorage 同步存储，不再依赖 GM_setValue。
+// @author       Muse
 // @match        https://www.wnflb2023.com/forum-*.html
 // @match        https://www.wnflb2023.com/forum.php?mod=forumdisplay*
-// @grant        GM_setValue
+// @match        https://wnflb2023.com/forum-*.html
+// @match        https://wnflb2023.com/forum.php?mod=forumdisplay*
+// @match        https://*.wnflb2023.com/forum-*.html
+// @match        https://*.wnflb2023.com/forum.php?mod=forumdisplay*
 // @grant        GM_getValue
+// @run-at       document-idle
 // ==/UserScript==
 
 (function () {
     'use strict';
-    const KEY_PREFIX = 'read_post_';
-    let observer = null;
-    let refreshDebounceTimer = null;
 
-    function getTidFromRow(rowEl) {
-        const id = rowEl.id;
-        if (!id) return null;
-        const m = id.match(/normalthread_(\d+)/);
-        return m ? m[1] : null;
-    }
+    // ------------------------------------------------------------------
+    // 原脚本两个 bug 的根因（对照你发的 upload.html 实测）：
+    //
+    // 1) 红色标题不生效：
+    //    全站唯一的红色标题是置顶帖，HTML 是
+    //    <tbody id="stickthread_128846"> …
+    //    <a class="s xst" style="font-weight: bold;color: #EE1B2E;">…
+    //    原脚本只认 tbody[id^="normalthread_"]，置顶帖的
+    //    stickthread_ 根本不在扫描/点击范围里，所以点它既不
+    //    记录、刷新后也不变灰。其余普通帖是蓝色 #2897C5，
+    //    同样是行内 style="color:..."，只改 link.style.color
+    //    会被行内样式 / 主题样式顶掉，必须用 !important
+    //    并且连标题里面的子元素一起覆盖。
+    //
+    // 2) 刷新后标记丢失：
+    //    原脚本用 GM_setValue / GM_getValue 逐条存。
+    //    在 iOS Safari 的油猴类扩展里，这组 API 不是真正的
+    //    同步落盘：点击时只改了当前页面的 DOM 样式（所以
+    //    “刚点完看着生效”），写入经常没来得及持久化，
+    //    刷新后 GM_getValue 又读不到，就全丢了。
+    //    换成同源 localStorage：setItem 是同步写盘，
+    //    刷新 / 切后台回来 / bfcache 返回都能读到。
+    //    另外改成“一个 key 存全部 tid 的 JSON”，不再
+    //    一帖一 key，避免逐条写丢、写漏。
+    //
+    // 注意：旧版存在 GM 里、但刷新后读不到的标记是救不
+    // 回来的（它们本来就没存住）。新版装好后重新点一次，
+    // 之后就不会再丢。下面 migrateFromGM() 只做尽力迁移：
+    // 能读到的旧标记会一次性搬到 localStorage。
+    // ------------------------------------------------------------------
 
-    function isRead(tid) {
-        return GM_getValue(KEY_PREFIX + tid, false);
-    }
+    var LS_KEY = 'wnflb_read_tids_v1';
+    var GM_PREFIX = 'read_post_';
+    var EXPIRE_MS = 180 * 24 * 3600 * 1000; // 180 天后清理
+    var MAX_KEEP = 3000;                    // 最多保留条数
 
-    function markRow(el, tid) {
-        const link = el.querySelector('a.s.xst');
-        if (!link) return;
-        if (isRead(tid)) {
-            link.style.color = '#999';
-            link.style.textDecoration = 'line-through';
+    // tid -> 时间戳
+    var readMap = {};
+    var memoryOnly = false; // localStorage 不可用时退化为内存（仅当次有效）
+
+    // ---------- 存储 ----------
+    function load() {
+        readMap = {};
+        try {
+            var raw = localStorage.getItem(LS_KEY);
+            if (!raw) return;
+            var obj = JSON.parse(raw);
+            if (!obj || typeof obj !== 'object') return;
+            var now = Date.now();
+            Object.keys(obj).forEach(function (tid) {
+                var ts = Number(obj[tid]) || 0;
+                if (ts && now - ts < EXPIRE_MS) readMap[tid] = ts;
+            });
+        } catch (e) {
+            memoryOnly = true;
         }
     }
 
-    function scanRows() {
-        const rows = document.querySelectorAll('tbody[id^="normalthread_"]');
-        rows.forEach(row => {
-            const tid = getTidFromRow(row);
-            if (tid) markRow(row, tid);
+    function save() {
+        if (memoryOnly) return;
+        try {
+            // 超量时删最旧的一半，防止 QuotaExceeded 导致整批写失败
+            var tids = Object.keys(readMap);
+            if (tids.length > MAX_KEEP) {
+                tids.sort(function (a, b) { return readMap[a] - readMap[b]; });
+                tids.slice(0, tids.length - MAX_KEEP).forEach(function (t) { delete readMap[t]; });
+            }
+            localStorage.setItem(LS_KEY, JSON.stringify(readMap));
+        } catch (e) {
+            try {
+                var keys = Object.keys(readMap);
+                keys.sort(function (a, b) { return readMap[a] - readMap[b]; });
+                keys.slice(0, Math.ceil(keys.length / 2)).forEach(function (t) { delete readMap[t]; });
+                localStorage.setItem(LS_KEY, JSON.stringify(readMap));
+            } catch (e2) { memoryOnly = true; }
+        }
+    }
+
+    function isRead(tid) { return !!readMap[tid]; }
+
+    // 尽力迁移旧版 GM 存储（只读一次，能读到多少算多少）
+    function migrateFromGM() {
+        try {
+            if (typeof GM_getValue !== 'function') return;
+            if (Object.keys(readMap).length > 0) return; // 已有新数据，不覆盖
+            var changed = false;
+            document.querySelectorAll('a.xst').forEach(function (link) {
+                var tid = getTid(link);
+                if (!tid || readMap[tid]) return;
+                var v;
+                try { v = GM_getValue(GM_PREFIX + tid, false); } catch (e) { return; }
+                if (v && typeof v.then === 'function') {
+                    v.then(function (val) {
+                        if (val) { readMap[tid] = Date.now(); save(); scan(); }
+                    }).catch(function () {});
+                    return;
+                }
+                if (v === true) { readMap[tid] = Date.now(); changed = true; }
+            });
+            if (changed) save();
+        } catch (e) { /* 迁移失败不影响主流程 */ }
+    }
+
+    // ---------- 取 tid ----------
+    // 置顶帖行 id 是 stickthread_xxx，普通帖是 normalthread_xxx，
+    // 两种都要认；行 id 拿不到时退到标题链接里的 tid=
+    function getTid(link) {
+        if (!link) return null;
+        var row = link.closest('tbody[id^="normalthread_"], tbody[id^="stickthread_"]');
+        if (row && row.id) {
+            var m = row.id.match(/^(?:normalthread|stickthread)_(\d+)$/);
+            if (m) return m[1];
+        }
+        var href = link.getAttribute('href') || '';
+        var hm = href.match(/(?:[?&]tid=|thread-)(\d+)/);
+        if (hm) return hm[1];
+        var row2 = link.closest('tbody[id]');
+        if (row2 && row2.id) {
+            var m2 = row2.id.match(/(\d+)/);
+            if (m2) return m2[1];
+        }
+        return null;
+    }
+
+    // ---------- 样式 ----------
+    // 只用 link.style.color = '#999' 不够：
+    // 标题本身带行内 style="color:#EE1B2E / #2897C5"，主题 CSS
+    // 也可能带权重，必须用 !important；标题内如有子元素
+    // （<font>/<span> 等）也要一起覆盖，否则子元素颜色会透出来。
+    // 用 class + !important CSS 一次解决，行内 !important 做双保险。
+    function injectCSS() {
+        if (document.getElementById('wnflb-read-style')) return;
+        var style = document.createElement('style');
+        style.id = 'wnflb-read-style';
+        style.textContent =
+            'a.xst.wnflb-read{color:#999 !important;text-decoration:line-through !important;}' +
+            'a.xst.wnflb-read *{color:#999 !important;text-decoration:line-through !important;}';
+        (document.head || document.documentElement).appendChild(style);
+    }
+
+    function markLink(link) {
+        if (!link || link.classList.contains('wnflb-read')) {
+            // 已加 class 也补一次行内 !important，防止主题后加载覆盖
+            if (link) applyInline(link);
+            return;
+        }
+        link.classList.add('wnflb-read');
+        applyInline(link);
+    }
+
+    function applyInline(link) {
+        try {
+            link.style.setProperty('color', '#999', 'important');
+            link.style.setProperty('text-decoration', 'line-through', 'important');
+            link.querySelectorAll('*').forEach(function (el) {
+                el.style.setProperty('color', '#999', 'important');
+                el.style.setProperty('text-decoration', 'line-through', 'important');
+                if (el.tagName === 'FONT') el.removeAttribute('color');
+            });
+            if (link.tagName === 'FONT') link.removeAttribute('color');
+        } catch (e) { /* 旧 WebKit 忽略即可，class 的 !important 已生效 */ }
+    }
+
+    function markAsRead(tid, link) {
+        if (!tid) return;
+        readMap[tid] = Date.now();
+        save(); // 同步落盘：写完才返回，刷新不会丢
+        if (link) markLink(link);
+    }
+
+    // ---------- 扫描 ----------
+    // 不再按 tbody id 枚举，直接扫所有 a.xst 标题链接，
+    // 置顶 / 普通 / 翻页后 AJAX 插进来的新行全覆盖。
+    function scan() {
+        document.querySelectorAll('a.xst').forEach(function (link) {
+            var tid = getTid(link);
+            if (tid && isRead(tid)) markLink(link);
         });
     }
 
-    function bindClick() {
-        document.addEventListener('click', function (e) {
-            const link = e.target.closest('a.s.xst');
-            if (!link) return;
-            const row = link.closest('tbody[id^="normalthread_"]');
-            if (!row) return;
-            const tid = getTidFromRow(row);
-            if (!tid) return;
-            GM_setValue(KEY_PREFIX + tid, true);
-            link.style.color = '#999';
-            link.style.textDecoration = 'line-through';
-        }, true);
+    // ---------- 事件（只绑一次，pageshow 重复 init 也不重复绑） ----------
+    function onTitlePointerDown(e) {
+        var link = e.target && e.target.closest ? e.target.closest('a.xst') : null;
+        if (!link) return;
+        var tid = getTid(link);
+        if (tid) markAsRead(tid, link);
     }
 
+    function bindOnce() {
+        if (window.__wnflbReadInstalled) return;
+        window.__wnflbReadInstalled = true;
+        // click：正常点开；capture 阶段先记，避免 atarget / 跳转抢跑
+        document.addEventListener('click', onTitlePointerDown, true);
+        // auxclick：中键 / 新标签打开；contextmenu：iOS 长按“在新标签页中打开”
+        // 不走 click，这两种原来都会漏记
+        document.addEventListener('auxclick', onTitlePointerDown, true);
+        document.addEventListener('contextmenu', onTitlePointerDown, true);
+        // 别的标签页点了同一帖，本页同步变灰
+        window.addEventListener('storage', function (e) {
+            if (e.key === LS_KEY) { load(); scan(); }
+        });
+    }
+
+    // ---------- 启动 ----------
+    var debounceTimer = null;
     function startObserver() {
-        if (observer) observer.disconnect();
-        observer = new MutationObserver(() => {
-            clearTimeout(refreshDebounceTimer);
-            refreshDebounceTimer = setTimeout(scanRows, 80);
+        if (window.__wnflbReadObserver) return;
+        var observer = new MutationObserver(function () {
+            clearTimeout(debounceTimer);
+            debounceTimer = setTimeout(scan, 100);
         });
-        observer.observe(document.body, { childList: true, subtree: true });
+        observer.observe(document.documentElement, { childList: true, subtree: true });
+        window.__wnflbReadObserver = observer;
     }
 
     function init() {
-        scanRows();
-        bindClick();
+        injectCSS();
+        load();
+        scan();
+        migrateFromGM();
+        scan();
+        bindOnce();
         startObserver();
     }
 
-    init();
-
-    // iOS Safari 切后台回来重刷标记
-    window.addEventListener('pageshow', () => {
+    if (document.readyState === 'loading') {
+        document.addEventListener('DOMContentLoaded', init);
+    } else {
         init();
+    }
+
+    // iOS Safari 切后台 / 点返回（bfcache）回来：重新读盘再扫一遍，
+    // 不要重新 init（会重复绑监听、重复建 observer）
+    window.addEventListener('pageshow', function () { load(); scan(); });
+    document.addEventListener('visibilitychange', function () {
+        if (!document.hidden) { load(); scan(); }
     });
 })();
