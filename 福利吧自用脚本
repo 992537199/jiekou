@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         福利吧自用脚本
 // @namespace    http://tampermonkey.net/
-// @version      1.4
-// @description  福利吧自用：1) 已读标题变灰+删除线；2) 百家姓自动解密链接/磁力/ed2k/%编码中文文字，蓝色显示+复制；3) 白色/同色/极小字隐藏文字揭示为红底白字；4) 藏在文字/标点/表情/图片里的链接显出真实地址+复制；引用里的内容不处理。
+// @version      1.5
+// @description  福利吧自用：1) 已读标题变灰+删除线；2) 百家姓自动解密链接/磁力/ed2k/%编码中文文字，蓝色显示+复制，磁力/ed2k 可点“查看”弹窗预览文件名、大小、截图；3) 白色/同色/极小字隐藏文字揭示为红底白字；4) 藏在文字/标点/表情/图片里的链接显出真实地址+复制；引用里的内容不处理。
 // @author       Muse
 // @match        https://www.wnflb2023.com/forum-*.html
 // @match        https://www.wnflb2023.com/forum.php?mod=forumdisplay*
@@ -34,11 +34,45 @@
     //    -> https://www.wnflb2023.com
     //  - 只认解密后确实是链接或 40 位磁力的串，普通中文里
     //    零星出现的姓氏不会误触发。
-    //  - v1.4 补：解密后是 % 编码中文的也显示。
+    //  - v1.4 补：解密后是 % 编码中文的也显示。115 帖 291914
+    //    18 楼第二段解出来是
+    //    102087263%E9%82%80%E8%AF%B7%E4%BD%A0%E5%8A%A0%E5%85%A5…
+    //    即 “102087263邀请你加入共享文件夹"蒙眼番号"，加入后
+    //    可共同管理文件夹。”——中文要先 % 编码成 ASCII 才能
+    //    用百家姓加密，v1.3 只认链接/磁力/ed2k，所以直接扔
+    //    掉了。换行本身没问题：第一段也是单独一行，解出来
+    //    是链接就正常显示了；第二段是换行后的另一串，解出
+    //    来是文字才没显示。
+    // 功能二之二：磁力/ed2k 预览（v1.5 新增）
+    //  - 解密框的“复制”边上加“查看”，点后调
+    //    https://whatslink.info/api/v1/link?url=<磁力/ed2k>
+    //    实测返回 {"error":"","type":"FILE","file_type":"video",
+    //    "name":"SSNI-476.mp4","size":3754627840,"count":1,
+    //    "screenshots":[{"screenshot":"https://whatslink.info/image/…"}]}
+    //    接口带 Access-Control-Allow-Origin: *，页面里直接
+    //    fetch 就能用，不用 GM_xmlhttpRequest。
+    //    未知磁力返回 type UNKNOWN、size 0、screenshots null，
+    //    error 还是空串，所以按 type/size 判断有没有查到。
+    //    http 链接调这个接口只会返回 UNKNOWN 空结果，
+    //    所以“查看”只加在磁力/ed2k 框上，不加在普通链接框上。
+    //  - v1.5 修订版：只有“查看”，不要下载功能，弹窗里
+    //    没有“下载到 aria2”按钮，底下只有一个“复制链接”。
+    //    （第一版 v1.5 里有 aria2，已按要求整段删掉。）
     // 功能三：白色隐藏文字揭示（v1.3 合并，原“白色隐藏文字”脚本）
     //  - 帖子里 <font color="#ffffff"> 这类白字、同色字、极小字，
     //    在浅色背景上根本看不见，改成红底白字直接显出来。
-    // 功能四：藏起来的链接显形
+    // 功能四：藏起来的链接显形（v1.3 合并，实测的两帖）
+    //  - 291954（牛牛视频）：“分享给大家<a href="https://share.feijipan.com/s/H8gN7qjr">。</a>”
+    //    链接文字只有一个句号“。”，不点根本不知道去哪。
+    //  - 291833（AI生图）：“可以复制👉<a href="https://fengchuanxiangzi.com/">点我开搞</a>”
+    //    链接文字是普通词“点我开搞”，同样看不出目的地。
+    //    原脚本只认 ≤3 字的链接文本，“点我开搞”是 4 个字，
+    //    按原样合进来会漏掉，所以阈值放宽到 ≤8 字，并另加
+    //    “纯标点/纯表情符号”判定。藏在图片里的（<a><img></a>）
+    //    和图片 alt/title 里带链接的也一起处理；二维码图片
+    //    暂时解不了，等找到实例帖子再补。
+    //  - 三、四都跳过引用（.quote / blockquote）和签名，和
+    //    百家姓解密 v1.2 的规则一致。
     // ==================================================================
 
     // ---------------- 已读标记：存储 ----------------
@@ -142,9 +176,36 @@
             '.wnflb-decrypt-box .wnflb-decrypt-link{flex:1 1 auto;min-width:0;color:#0b57d0 !important;' +
             'word-break:break-all;overflow-wrap:anywhere;}' +
             '.wnflb-decrypt-box a.wnflb-decrypt-link{text-decoration:underline;}' +
-            '.wnflb-decrypt-box button.wnflb-copy-btn{flex:0 0 auto;padding:3px 12px;border:none;border-radius:4px;' +
+            '.wnflb-decrypt-box button.wnflb-copy-btn,.wnflb-decrypt-box button.wnflb-view-btn{flex:0 0 auto;padding:3px 12px;border:none;border-radius:4px;' +
             'background:#1a73e8;color:#fff;font-size:13px;line-height:1.6;cursor:pointer;white-space:nowrap;}' +
-            '.wnflb-decrypt-box button.wnflb-copy-btn:active{opacity:.8;}' +
+            '.wnflb-decrypt-box button.wnflb-copy-btn:active,.wnflb-decrypt-box button.wnflb-view-btn:active{opacity:.8;}' +
+            '.wnflb-decrypt-box button.wnflb-view-btn:disabled{opacity:.6;}' +
+            // 磁力/ed2k 预览弹窗：按截图做的深色弹窗
+            '#wnflb-preview-overlay{position:fixed;inset:0;z-index:999999;display:flex;align-items:center;justify-content:center;' +
+            'background:rgba(0,0,0,.6);padding:12px;box-sizing:border-box;}' +
+            '#wnflb-preview-modal{width:100%;max-width:560px;max-height:88vh;overflow-y:auto;-webkit-overflow-scrolling:touch;' +
+            'background:#232336;border-radius:14px;color:#fff;box-sizing:border-box;' +
+            'box-shadow:0 12px 40px rgba(0,0,0,.5);font-size:15px;line-height:1.6;}' +
+            '#wnflb-preview-modal .wnflb-pv-head{display:flex;align-items:center;justify-content:space-between;' +
+            'padding:14px 16px;border-bottom:1px solid rgba(255,255,255,.08);font-size:17px;font-weight:bold;}' +
+            '#wnflb-preview-modal .wnflb-pv-close{flex:0 0 auto;width:30px;height:30px;border:none;border-radius:8px;' +
+            'background:#3a3a4d;color:#fff;font-size:16px;line-height:1;cursor:pointer;}' +
+            '#wnflb-preview-modal .wnflb-pv-body{padding:14px 16px;}' +
+            '#wnflb-preview-modal .wnflb-pv-info{background:#141422;border-radius:10px;padding:12px 14px;' +
+            'word-break:break-all;overflow-wrap:anywhere;}' +
+            '#wnflb-preview-modal .wnflb-pv-name{font-weight:bold;font-size:16px;margin-bottom:6px;}' +
+            '#wnflb-preview-modal .wnflb-pv-meta{color:#d5d5e0;font-size:16px;}' +
+            '#wnflb-preview-modal .wnflb-pv-shots{margin-top:16px;}' +
+            '#wnflb-preview-modal .wnflb-pv-shots h3{margin:0 0 8px;font-size:16px;}' +
+            '#wnflb-preview-modal .wnflb-pv-main{width:100%;border-radius:10px;background:#000;display:block;}' +
+            '#wnflb-preview-modal .wnflb-pv-thumbs{display:flex;gap:8px;margin-top:8px;overflow-x:auto;}' +
+            '#wnflb-preview-modal .wnflb-pv-thumbs img{flex:0 0 auto;width:76px;height:52px;object-fit:cover;' +
+            'border-radius:6px;cursor:pointer;border:2px solid transparent;box-sizing:border-box;}' +
+            '#wnflb-preview-modal .wnflb-pv-thumbs img.wnflb-pv-sel{border-color:#7aa5ff;}' +
+            '#wnflb-preview-modal .wnflb-pv-empty{color:#9a9ab0;font-size:14px;}' +
+            '#wnflb-preview-modal .wnflb-pv-foot{display:flex;gap:10px;padding:0 16px 16px;}' +
+            '#wnflb-preview-modal .wnflb-pv-copy{flex:1 1 auto;padding:10px 16px;border:none;border-radius:8px;' +
+            'background:#2a2a3a;color:#fff;font-size:15px;cursor:pointer;text-align:center;}' +
             // 论坛是深色主题时，解密框也换成深底浅蓝字，别刺眼
             'html.darking .wnflb-decrypt-box{background:#12283f;border-color:#2a4a6b;color:#7db8ff;}' +
             'html.darking .wnflb-decrypt-box .wnflb-decrypt-label,' +
@@ -397,7 +458,170 @@
             copyText(info.text, btn);
         });
         box.appendChild(btn);
+
+        // 磁力 / ed2k 才有“查看”：普通 http 链接调 whatslink
+        // 只会返回 UNKNOWN 空结果，没必要加
+        if (info.kind === 'magnet' || info.kind === 'ed2k') {
+            var viewBtn = document.createElement('button');
+            viewBtn.type = 'button';
+            viewBtn.className = 'wnflb-view-btn';
+            viewBtn.textContent = '查看';
+            viewBtn.addEventListener('click', function (e) {
+                e.preventDefault();
+                e.stopPropagation();
+                openLinkPreview(info.text, info.kind);
+            });
+            box.appendChild(viewBtn);
+        }
         return box;
+    }
+
+    // ---------------- 磁力 / ed2k 预览弹窗 ----------------
+    var previewCache = {};
+
+    function formatSize(bytes) {
+        var n = Number(bytes) || 0;
+        if (n <= 0) return '未知';
+        var units = ['B', 'KB', 'MB', 'GB', 'TB'];
+        var i = 0;
+        var v = n;
+        while (v >= 1024 && i < units.length - 1) { v /= 1024; i++; }
+        return (i === 0 ? v : v.toFixed(2)) + ' ' + units[i];
+    }
+
+    function closeLinkPreview() {
+        var overlay = document.getElementById('wnflb-preview-overlay');
+        if (overlay && overlay.parentNode) overlay.parentNode.removeChild(overlay);
+        try { document.body.style.overflow = ''; } catch (e) {}
+        document.removeEventListener('keydown', onPreviewKeydown, true);
+    }
+
+    function onPreviewKeydown(e) {
+        if (e.key === 'Escape') closeLinkPreview();
+    }
+
+    function openLinkPreview(linkText, kind) {
+        closeLinkPreview();
+        var isEd2k = kind === 'ed2k';
+        var overlay = document.createElement('div');
+        overlay.id = 'wnflb-preview-overlay';
+        var modal = document.createElement('div');
+        modal.id = 'wnflb-preview-modal';
+        modal.setAttribute('role', 'dialog');
+
+        var head = document.createElement('div');
+        head.className = 'wnflb-pv-head';
+        var title = document.createElement('span');
+        title.textContent = isEd2k ? 'ed2k 链接预览' : '磁力链接预览';
+        var closeBtn = document.createElement('button');
+        closeBtn.type = 'button';
+        closeBtn.className = 'wnflb-pv-close';
+        closeBtn.textContent = '×';
+        closeBtn.setAttribute('aria-label', '关闭');
+        closeBtn.addEventListener('click', closeLinkPreview);
+        head.appendChild(title);
+        head.appendChild(closeBtn);
+        modal.appendChild(head);
+
+        var body = document.createElement('div');
+        body.className = 'wnflb-pv-body';
+        body.textContent = '正在查询 whatslink.info…';
+        modal.appendChild(body);
+
+        var foot = document.createElement('div');
+        foot.className = 'wnflb-pv-foot';
+        var copyBtn = document.createElement('button');
+        copyBtn.type = 'button';
+        copyBtn.className = 'wnflb-pv-copy';
+        copyBtn.textContent = '复制链接';
+        copyBtn.addEventListener('click', function () { copyText(linkText, copyBtn); });
+        foot.appendChild(copyBtn);
+        modal.appendChild(foot);
+
+        overlay.appendChild(modal);
+        overlay.addEventListener('click', function (e) {
+            if (e.target === overlay) closeLinkPreview();
+        });
+        document.addEventListener('keydown', onPreviewKeydown, true);
+        document.body.appendChild(overlay);
+        try { document.body.style.overflow = 'hidden'; } catch (e) {}
+
+        // 先显示缓存，点第二次不用重新请求
+        var cached = previewCache[linkText];
+        if (cached) { renderPreview(body, cached, linkText); return; }
+        var apiUrl = 'https://whatslink.info/api/v1/link?url=' + encodeURIComponent(linkText);
+        fetch(apiUrl).then(function (r) { return r.json(); }).then(function (data) {
+            previewCache[linkText] = data;
+            // 用户可能已经关了弹窗，没挂在页面上就不渲染
+            if (!document.getElementById('wnflb-preview-overlay')) return;
+            renderPreview(body, data, linkText);
+        }).catch(function () {
+            if (!document.getElementById('wnflb-preview-overlay')) return;
+            body.textContent = '';
+            var err = document.createElement('div');
+            err.className = 'wnflb-pv-empty';
+            err.textContent = '查询失败：网络错误或 whatslink.info 暂时不可用，稍后再点“查看”试试。链接本身不受影响，仍可复制。';
+            body.appendChild(err);
+        });
+    }
+
+    function renderPreview(body, data, linkText) {
+        body.textContent = '';
+        var info = document.createElement('div');
+        info.className = 'wnflb-pv-info';
+        var name = document.createElement('div');
+        name.className = 'wnflb-pv-name';
+        name.textContent = (data && data.name) ? data.name : linkText;
+        info.appendChild(name);
+        var meta = document.createElement('div');
+        meta.className = 'wnflb-pv-meta';
+        var found = data && data.type && data.type !== 'UNKNOWN' && (Number(data.size) > 0 || (data.screenshots && data.screenshots.length));
+        if (found) {
+            var typeText = data.file_type || data.type || '未知';
+            meta.textContent = '大小：' + formatSize(data.size) + '　　类型：' + typeText + '　　文件数：' + (data.count == null ? '未知' : data.count);
+        } else if (data && data.error) {
+            meta.textContent = '查询失败：' + data.error;
+        } else {
+            meta.textContent = '未找到该链接的信息，可能是新资源或索引中还没有它。链接本身不受影响，仍可复制。';
+        }
+        info.appendChild(meta);
+        body.appendChild(info);
+
+        var shots = (data && data.screenshots) || [];
+        var shotsBox = document.createElement('div');
+        shotsBox.className = 'wnflb-pv-shots';
+        var h = document.createElement('h3');
+        h.textContent = '预览截图' + (shots.length ? ' (' + shots.length + ')' : '');
+        shotsBox.appendChild(h);
+        if (shots.length) {
+            var main = document.createElement('img');
+            main.className = 'wnflb-pv-main';
+            main.src = shots[0].screenshot;
+            main.alt = '预览截图';
+            shotsBox.appendChild(main);
+            var thumbs = document.createElement('div');
+            thumbs.className = 'wnflb-pv-thumbs';
+            shots.forEach(function (s, idx) {
+                var th = document.createElement('img');
+                th.src = s.screenshot;
+                th.alt = '截图 ' + (idx + 1);
+                th.loading = 'lazy';
+                if (idx === 0) th.classList.add('wnflb-pv-sel');
+                th.addEventListener('click', function () {
+                    main.src = s.screenshot;
+                    thumbs.querySelectorAll('img').forEach(function (im) { im.classList.remove('wnflb-pv-sel'); });
+                    th.classList.add('wnflb-pv-sel');
+                });
+                thumbs.appendChild(th);
+            });
+            shotsBox.appendChild(thumbs);
+        } else {
+            var empty = document.createElement('div');
+            empty.className = 'wnflb-pv-empty';
+            empty.textContent = found ? '暂无预览截图。' : '';
+            if (empty.textContent) shotsBox.appendChild(empty);
+        }
+        body.appendChild(shotsBox);
     }
 
     // 这个加密串是否已经在同一容器里显示过解密框
