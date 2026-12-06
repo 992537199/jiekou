@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         福利吧自用脚本
 // @namespace    http://tampermonkey.net/
-// @version      1.3
-// @description  福利吧自用：1) 已读标题变灰+删除线；2) 百家姓自动解密链接/磁力/ed2k，蓝色显示+复制；3) 白色/同色/极小字隐藏文字揭示为红底白字；4) 藏在文字/标点/表情/图片里的链接显出真实地址+复制；引用里的内容不处理。
+// @version      1.4
+// @description  福利吧自用：1) 已读标题变灰+删除线；2) 百家姓自动解密链接/磁力/ed2k/%编码中文文字，蓝色显示+复制；3) 白色/同色/极小字隐藏文字揭示为红底白字；4) 藏在文字/标点/表情/图片里的链接显出真实地址+复制；引用里的内容不处理。
 // @author       Muse
 // @match        https://www.wnflb2023.com/forum-*.html
 // @match        https://www.wnflb2023.com/forum.php?mod=forumdisplay*
@@ -34,21 +34,11 @@
     //    -> https://www.wnflb2023.com
     //  - 只认解密后确实是链接或 40 位磁力的串，普通中文里
     //    零星出现的姓氏不会误触发。
+    //  - v1.4 补：解密后是 % 编码中文的也显示。
     // 功能三：白色隐藏文字揭示（v1.3 合并，原“白色隐藏文字”脚本）
     //  - 帖子里 <font color="#ffffff"> 这类白字、同色字、极小字，
     //    在浅色背景上根本看不见，改成红底白字直接显出来。
-    // 功能四：藏起来的链接显形（v1.3 合并，实测的两帖）
-    //  - 291954（牛牛视频）：“分享给大家<a href="https://share.feijipan.com/s/H8gN7qjr">。</a>”
-    //    链接文字只有一个句号“。”，不点根本不知道去哪。
-    //  - 291833（AI生图）：“可以复制👉<a href="https://fengchuanxiangzi.com/">点我开搞</a>”
-    //    链接文字是普通词“点我开搞”，同样看不出目的地。
-    //    原脚本只认 ≤3 字的链接文本，“点我开搞”是 4 个字，
-    //    按原样合进来会漏掉，所以阈值放宽到 ≤8 字，并另加
-    //    “纯标点/纯表情符号”判定。藏在图片里的（<a><img></a>）
-    //    和图片 alt/title 里带链接的也一起处理；二维码图片
-    //    暂时解不了，等找到实例帖子再补。
-    //  - 三、四都跳过引用（.quote / blockquote）和签名，和
-    //    百家姓解密 v1.2 的规则一致。
+    // 功能四：藏起来的链接显形
     // ==================================================================
 
     // ---------------- 已读标记：存储 ----------------
@@ -149,15 +139,16 @@
             'border-left:3px solid #1a73e8;border-radius:6px;color:#0b57d0;' +
             'font-size:14px;line-height:1.6;word-break:break-all;overflow-wrap:anywhere;}' +
             '.wnflb-decrypt-box .wnflb-decrypt-label{flex:0 0 auto;font-weight:bold;color:#0b57d0;white-space:nowrap;}' +
-            '.wnflb-decrypt-box a.wnflb-decrypt-link{flex:1 1 auto;min-width:0;color:#0b57d0 !important;' +
-            'text-decoration:underline;word-break:break-all;overflow-wrap:anywhere;}' +
+            '.wnflb-decrypt-box .wnflb-decrypt-link{flex:1 1 auto;min-width:0;color:#0b57d0 !important;' +
+            'word-break:break-all;overflow-wrap:anywhere;}' +
+            '.wnflb-decrypt-box a.wnflb-decrypt-link{text-decoration:underline;}' +
             '.wnflb-decrypt-box button.wnflb-copy-btn{flex:0 0 auto;padding:3px 12px;border:none;border-radius:4px;' +
             'background:#1a73e8;color:#fff;font-size:13px;line-height:1.6;cursor:pointer;white-space:nowrap;}' +
             '.wnflb-decrypt-box button.wnflb-copy-btn:active{opacity:.8;}' +
             // 论坛是深色主题时，解密框也换成深底浅蓝字，别刺眼
             'html.darking .wnflb-decrypt-box{background:#12283f;border-color:#2a4a6b;color:#7db8ff;}' +
             'html.darking .wnflb-decrypt-box .wnflb-decrypt-label,' +
-            'html.darking .wnflb-decrypt-box a.wnflb-decrypt-link{color:#7db8ff !important;}' +
+            'html.darking .wnflb-decrypt-box .wnflb-decrypt-link{color:#7db8ff !important;}' +
             // 白色隐藏文字揭示：红底白字（原脚本的样式，改成
             // 就地加样式，不再把 <p> 整个替换成 <span> 破坏排版）
             '.wnflb-hidden-revealed{background:#d92121 !important;color:#fff !important;' +
@@ -294,6 +285,33 @@
             (!strict || decoded.indexOf('www.') === 0 || dots >= 2)) {
             return { kind: 'link', text: 'https://' + decoded, href: 'https://' + decoded };
         }
+        // % 编码过的中文/句子：中文没法直接用百家姓加密，
+        // 发帖人先把它 % 编码成 ASCII 再加密，解出来就是
+        // 一串 %E9%82%80… 这种。先 decodeURIComponent，
+        // 解出来是链接/磁力/ed2k 的按那种显示，否则只要
+        // 是可读中文（至少 2 个汉字）或带空格的英文句子，
+        // 就按文字显示，复制按钮复制解码后的可读文字。
+        // 纯 ASCII 无空格无 % 的长串不认：普通人名串
+        // （如“赵钱孙李周吴郑王冯陈褚卫…”）解出来正好是
+        // 这种样子，认了会出假框。
+        if (decoded.indexOf('%') !== -1 && /%[0-9A-Fa-f]{2}/.test(decoded)) {
+            var unq = null;
+            try { unq = decodeURIComponent(decoded); } catch (e) { unq = null; }
+            if (unq && unq !== decoded) {
+                if (/^magnet:\?[^\s]+$/i.test(unq)) return { kind: 'magnet', text: unq, href: unq };
+                if (/^https?:\/\/[a-z0-9-]+(\.[a-z0-9-]+)+([/?#]\S*)?$/i.test(unq) &&
+                    /\.[a-z]{2,}(\/|$|\?|#)/i.test(unq)) return { kind: 'link', text: unq, href: unq };
+                if (/^ed2k:\/\/\|file\|[^|\s]+\|\d+\|[0-9a-fA-F]{32}\|\/$/i.test(unq)) return { kind: 'ed2k', text: unq, href: unq };
+                var cjkCount = (unq.match(/[\u4e00-\u9fa5]/g) || []).length;
+                var badCount = (unq.match(/[^\u4e00-\u9fa5a-zA-Z0-9\s.,;:!?()\[\]{}"'“”‘’、，。！？：；（）《》…—·~\-_+#@%\/\\]/g) || []).length;
+                if (unq.length >= 4 && cjkCount >= 2 && badCount === 0) {
+                    return { kind: 'text', text: unq, href: null, raw: decoded };
+                }
+                if (unq.length >= 8 && /\s/.test(unq) && /^[ -~]+$/.test(unq)) {
+                    return { kind: 'text', text: unq, href: null, raw: decoded };
+                }
+            }
+        }
         return null;
     }
 
@@ -355,15 +373,18 @@
 
         var label = document.createElement('span');
         label.className = 'wnflb-decrypt-label';
-        label.textContent = info.kind === 'magnet' ? '解密（磁力）：' : info.kind === 'ed2k' ? '解密（ed2k）：' : '解密：';
+        label.textContent = info.kind === 'magnet' ? '解密（磁力）：' : info.kind === 'ed2k' ? '解密（ed2k）：' : info.kind === 'text' ? '解密（文字）：' : '解密：';
         box.appendChild(label);
 
-        var link = document.createElement('a');
+        // 文字类解密没有 href，用 span 显示，不做成链接
+        var link = info.href ? document.createElement('a') : document.createElement('span');
         link.className = 'wnflb-decrypt-link';
-        link.href = info.href;
+        if (info.href) {
+            link.href = info.href;
+            link.target = '_blank';
+            link.rel = 'noopener noreferrer';
+        }
         link.textContent = info.text;
-        link.target = '_blank';
-        link.rel = 'noopener noreferrer';
         box.appendChild(link);
 
         var btn = document.createElement('button');
@@ -545,8 +566,11 @@
     function findResourceInText(text) {
         if (!text) return null;
         var m = text.match(/magnet:\?[^\s"'<>]+|ed2k:\/\/[^\s"'<>]+|https?:\/\/[^\s"'<>]+|\b[0-9a-fA-F]{40}\b/);
-        if (!m) return null;
-        return classifyDecoded(m[0].replace(/[.,;)\]]+$/, ''), false);
+        if (m) return classifyDecoded(m[0].replace(/[.,;)\]]+$/, ''), false);
+        // 白字里整段都是 % 编码中文的，上面那条正则抓不到，
+        // 直接按整段文字分类，文字类的也能出框
+        var whole = classifyDecoded(text.trim(), false);
+        return whole && whole.kind === 'text' ? whole : null;
     }
 
     function revealHiddenText(el) {
