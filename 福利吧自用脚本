@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         福利吧自用脚本
 // @namespace    http://tampermonkey.net/
-// @version      1.2
-// @description  福利吧自用：1) 已读标题变灰+删除线（置顶红标题也生效，刷新不丢）；2) 自动解密百家姓加密的链接/磁力/ed2k，解密结果蓝色显示在加密内容下方，带复制按钮，40位磁力自动补前缀；引用（.quote / blockquote）里的内容不解密。
+// @version      1.3
+// @description  福利吧自用：1) 已读标题变灰+删除线；2) 百家姓自动解密链接/磁力/ed2k，蓝色显示+复制；3) 白色/同色/极小字隐藏文字揭示为红底白字；4) 藏在文字/标点/表情/图片里的链接显出真实地址+复制；引用里的内容不处理。
 // @author       Muse
 // @match        https://www.wnflb2023.com/forum-*.html
 // @match        https://www.wnflb2023.com/forum.php?mod=forumdisplay*
@@ -34,6 +34,21 @@
     //    -> https://www.wnflb2023.com
     //  - 只认解密后确实是链接或 40 位磁力的串，普通中文里
     //    零星出现的姓氏不会误触发。
+    // 功能三：白色隐藏文字揭示（v1.3 合并，原“白色隐藏文字”脚本）
+    //  - 帖子里 <font color="#ffffff"> 这类白字、同色字、极小字，
+    //    在浅色背景上根本看不见，改成红底白字直接显出来。
+    // 功能四：藏起来的链接显形（v1.3 合并，实测的两帖）
+    //  - 291954（牛牛视频）：“分享给大家<a href="https://share.feijipan.com/s/H8gN7qjr">。</a>”
+    //    链接文字只有一个句号“。”，不点根本不知道去哪。
+    //  - 291833（AI生图）：“可以复制👉<a href="https://fengchuanxiangzi.com/">点我开搞</a>”
+    //    链接文字是普通词“点我开搞”，同样看不出目的地。
+    //    原脚本只认 ≤3 字的链接文本，“点我开搞”是 4 个字，
+    //    按原样合进来会漏掉，所以阈值放宽到 ≤8 字，并另加
+    //    “纯标点/纯表情符号”判定。藏在图片里的（<a><img></a>）
+    //    和图片 alt/title 里带链接的也一起处理；二维码图片
+    //    暂时解不了，等找到实例帖子再补。
+    //  - 三、四都跳过引用（.quote / blockquote）和签名，和
+    //    百家姓解密 v1.2 的规则一致。
     // ==================================================================
 
     // ---------------- 已读标记：存储 ----------------
@@ -142,7 +157,20 @@
             // 论坛是深色主题时，解密框也换成深底浅蓝字，别刺眼
             'html.darking .wnflb-decrypt-box{background:#12283f;border-color:#2a4a6b;color:#7db8ff;}' +
             'html.darking .wnflb-decrypt-box .wnflb-decrypt-label,' +
-            'html.darking .wnflb-decrypt-box a.wnflb-decrypt-link{color:#7db8ff !important;}';
+            'html.darking .wnflb-decrypt-box a.wnflb-decrypt-link{color:#7db8ff !important;}' +
+            // 白色隐藏文字揭示：红底白字（原脚本的样式，改成
+            // 就地加样式，不再把 <p> 整个替换成 <span> 破坏排版）
+            '.wnflb-hidden-revealed{background:#d92121 !important;color:#fff !important;' +
+            'padding:2px 6px;border-radius:4px;font-weight:bold;line-height:1.8;}' +
+            '.wnflb-hidden-revealed a{color:#fff !important;}' +
+            // 藏起来的链接显形：链接后面跟的红色小条，里面是
+            // 真实地址（可点）+ 复制按钮
+            '.wnflb-link-reveal{display:inline-block;margin:2px 0 2px 6px;padding:2px 6px;' +
+            'background:#d92121;color:#fff;border-radius:4px;font-size:13px;line-height:1.6;' +
+            'font-weight:bold;word-break:break-all;overflow-wrap:anywhere;white-space:normal;}' +
+            '.wnflb-link-reveal a{color:#fff !important;text-decoration:underline;word-break:break-all;}' +
+            '.wnflb-link-reveal button{margin-left:6px;padding:1px 8px;border:none;border-radius:3px;' +
+            'background:#fff;color:#d92121;font-size:12px;line-height:1.6;cursor:pointer;white-space:nowrap;}';
         (document.head || document.documentElement).appendChild(style);
     }
 
@@ -245,6 +273,10 @@
         if (/^[0-9a-fA-F]{40}$/.test(decoded)) {
             var magnet = 'magnet:?xt=urn:btih:' + decoded;
             return { kind: 'magnet', text: magnet, href: magnet };
+        }
+        // 白色隐藏文字里直接写出来的 magnet:?……（不是 40 位裸 hash）
+        if (/^magnet:\?[^\s]+$/i.test(decoded)) {
+            return { kind: 'magnet', text: decoded, href: decoded };
         }
         if (/^https?:\/\/[a-z0-9-]+(\.[a-z0-9-]+)+([/?#]\S*)?$/i.test(decoded) &&
             /\.[a-z]{2,}(\/|$|\?|#)/i.test(decoded)) {
@@ -452,9 +484,236 @@
         });
     }
 
+    // ---------------- 白色隐藏文字揭示 + 藏起来的链接显形 ----------------
+    // 原“白色隐藏文字”脚本的逻辑，合并时修了这几个问题：
+    //  1) 原脚本把整个 <p> 替换成 <span>，会破坏排版；现改为
+    //     就地加 class + 行内样式，原标签、原链接都保留。
+    //  2) 原脚本只跑 forum.php*，现随主脚本跑全部匹配页。
+    //  3) 原脚本只认 ≤3 字的链接文本，“点我开搞”（4 字）会漏；
+    //     现放宽到 ≤8 字，并另加纯标点/纯表情判定。
+    //  4) 原脚本在深色主题下也会把白字涂红——深色底上白字
+    //     本来就看得见；现先算实际背景色，深底上的浅色字不涂。
+    //  5) 原脚本把找出的磁力/链接只存进数组，没有任何界面；
+    //     现白字里翻出的磁力/链接/ed2k 直接出蓝色解密框+复制按钮。
+    //  6) 原脚本连引用里的也揭示；现和解密一样跳过引用和签名。
+    function parseRGB(colorStr) {
+        if (!colorStr) return null;
+        var s = colorStr.trim().toLowerCase();
+        // 颜色名：只列会用到的几个，白字判断主要靠它和十六进制
+        var named = { white: [255, 255, 255], black: [0, 0, 0], yellow: [255, 255, 0], transparent: [0, 0, 0] };
+        if (named[s]) return { r: named[s][0], g: named[s][1], b: named[s][2], a: s === 'transparent' ? 0 : 1 };
+        var h3 = s.match(/^#([0-9a-f]{3})$/);
+        if (h3) return { r: parseInt(h3[1][0] + h3[1][0], 16), g: parseInt(h3[1][1] + h3[1][1], 16), b: parseInt(h3[1][2] + h3[1][2], 16), a: 1 };
+        var h6 = s.match(/^#([0-9a-f]{6})$/);
+        if (h6) return { r: parseInt(h6[1].slice(0, 2), 16), g: parseInt(h6[1].slice(2, 4), 16), b: parseInt(h6[1].slice(4, 6), 16), a: 1 };
+        var m = colorStr.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)(?:,\s*([.\d]+))?\)/i);
+        if (!m) return null;
+        return { r: +m[1], g: +m[2], b: +m[3], a: m[4] === undefined ? 1 : parseFloat(m[4]) };
+    }
+    function grayOf(c) { return c.r * 0.299 + c.g * 0.587 + c.b * 0.114; }
+    function isLightRGB(colorStr) {
+        var c = parseRGB(colorStr);
+        if (!c) {
+            var s = (colorStr || '').trim().toLowerCase();
+            return s === 'white' || s === '#fff' || s === '#ffffff';
+        }
+        if (c.a <= 0.2) return true;
+        return grayOf(c) > 192;
+    }
+    // 沿祖先往上找第一个不透明的背景色，判断浅色字是不是真看不见
+    function effectiveBgIsLight(el) {
+        var node = el;
+        while (node && node !== document.documentElement) {
+            try {
+                var bg = getComputedStyle(node).backgroundColor;
+                var c = parseRGB(bg);
+                if (c && c.a > 0) return grayOf(c) > 192;
+            } catch (e) {}
+            node = node.parentElement;
+        }
+        // 没找到背景色：深色主题下默认深底，浅色主题下默认浅底
+        var html = document.documentElement;
+        if (html.classList.contains('darking') || html.getAttribute('data-thememode') === 'dark') return false;
+        return true;
+    }
+    function fontHasExplicitColor(el) {
+        if (el.getAttribute && (el.getAttribute('color') || el.getAttribute('size'))) return true;
+        var s = el.style;
+        return !!(s && (s.color || s.backgroundColor || s.background || s.fontSize || s.opacity || s.visibility));
+    }
+
+    function findResourceInText(text) {
+        if (!text) return null;
+        var m = text.match(/magnet:\?[^\s"'<>]+|ed2k:\/\/[^\s"'<>]+|https?:\/\/[^\s"'<>]+|\b[0-9a-fA-F]{40}\b/);
+        if (!m) return null;
+        return classifyDecoded(m[0].replace(/[.,;)\]]+$/, ''), false);
+    }
+
+    function revealHiddenText(el) {
+        if (!el || el.classList.contains('wnflb-hidden-revealed')) return;
+        el.classList.add('wnflb-hidden-revealed');
+        try {
+            el.style.setProperty('background', '#d92121', 'important');
+            el.style.setProperty('color', '#ffffff', 'important');
+            el.style.setProperty('padding', '2px 6px', 'important');
+            el.style.setProperty('border-radius', '4px', 'important');
+            el.style.setProperty('font-weight', 'bold', 'important');
+            el.style.setProperty('line-height', '1.8', 'important');
+            var cs = getComputedStyle(el);
+            if (parseFloat(cs.fontSize) > 0 && parseFloat(cs.fontSize) < 8) {
+                el.style.setProperty('font-size', '14px', 'important');
+            }
+            if (parseFloat(cs.opacity) < 0.3) el.style.setProperty('opacity', '1', 'important');
+            if (cs.visibility === 'hidden') el.style.setProperty('visibility', 'visible', 'important');
+            // 里面的链接若本身也是浅色，一起改白，否则它在红底上还是看不清
+            el.querySelectorAll('a').forEach(function (a) {
+                try { if (isLightRGB(getComputedStyle(a).color)) a.style.setProperty('color', '#ffffff', 'important'); } catch (e) {}
+            });
+        } catch (e) {}
+        // 白字里翻出的如果是磁力/链接/ed2k，再出一个蓝色框+复制按钮
+        var fullText = (el.textContent || '').trim();
+        if (fullText && fullText.length <= 500) {
+            var info = findResourceInText(fullText);
+            if (info) {
+                var scope = el.closest ? (el.closest('td.t_f, .pcb, div.t_f') || el.parentElement) : el.parentElement;
+                if (scope && !alreadyShown(scope, info.text)) {
+                    var box = createDecryptBox(info.text, info);
+                    if (el.parentNode) el.parentNode.insertBefore(box, el.nextSibling);
+                }
+            }
+        }
+    }
+
+    function scanHiddenText(area) {
+        var els = area.querySelectorAll('font, span, b, i, strong, em, u, s, p, div, a');
+        els.forEach(function (el) {
+            try {
+                if (el.closest('.wnflb-decrypt-box, .wnflb-hidden-revealed, .wnflb-link-reveal, script, style')) return;
+                if (el.closest('.quote, blockquote, .sign')) return;
+                if (!fontHasExplicitColor(el)) return;
+                var cs = getComputedStyle(el);
+                var color = cs.color;
+                var bg = cs.backgroundColor;
+                var fs = parseFloat(cs.fontSize) || 0;
+                // 别只信 getComputedStyle：<font color="#ffffff"> 的
+                // 颜色在真浏览器里会算进 computed，但在某些环境
+                // （如 jsdom）里算不出来，直接读 color 属性更稳；
+                // <font size="1"> 同理，computed 字号约 10px，
+                // 只看 <8px 会漏，size 属性本身就是极小标记。
+                var ownColor = (el.getAttribute && el.getAttribute('color')) || (el.style && el.style.color) || null;
+                var colorForCheck = ownColor || color;
+                var sizeAttr = el.getAttribute ? el.getAttribute('size') : null;
+                var tinySize = (fs > 0 && fs < 8) || sizeAttr === '0' || sizeAttr === '1';
+                var needs = false;
+                // 白色/浅色字：只在浅色背景上才算藏（深底白字看得见，不涂）
+                if (isLightRGB(colorForCheck) && effectiveBgIsLight(el)) needs = true;
+                // 文字色等于背景色
+                else if (bg && bg !== 'rgba(0, 0, 0, 0)' && bg !== 'transparent' && color === bg) needs = true;
+                // 极小字号 / 近乎透明 / 隐藏
+                else if (tinySize) needs = true;
+                else if (parseFloat(cs.opacity) < 0.3 || cs.visibility === 'hidden') needs = true;
+                if (needs) revealHiddenText(el);
+            } catch (e) {}
+        });
+    }
+
+    function isInternalLink(href) {
+        if (!href) return true;
+        var h = href.trim();
+        if (h === '#' || h.indexOf('javascript:') === 0 || h.indexOf('mailto:') === 0) return true;
+        if (h.indexOf('forum.php') === 0 || h.indexOf('space-') === 0 || h.indexOf('/') === 0) return true;
+        try {
+            var u = new URL(h, location.href);
+            return u.hostname === location.hostname || u.hostname.indexOf('wnflb2023.com') !== -1;
+        } catch (e) { return true; }
+    }
+    function isTextItselfURL(text, href) {
+        var t = (text || '').trim();
+        if (!t) return false;
+        if (/^https?:\/\//i.test(t)) return true;
+        var norm = function (s) { return s.replace(/^https?:\/\//i, '').replace(/\/$/, ''); };
+        return norm(t) === norm(href) || href.indexOf(t) !== -1;
+    }
+
+    function revealHiddenLink(a) {
+        if (!a || a.classList.contains('wnflb-has-link-reveal')) return;
+        var href = a.getAttribute('href') || a.href || '';
+        if (!href || isInternalLink(href)) return;
+        var txt = (a.textContent || '').trim();
+        var hasImg = !!a.querySelector('img');
+        // 纯标点 / 纯表情符号 / 纯符号：一个字都不剩，如“。”、“👉”
+        var punctOrEmojiOnly = txt.length > 0 && /^[^a-zA-Z0-9\u4e00-\u9fa5]+$/u.test(txt);
+        var isHidden = !txt || hasImg || punctOrEmojiOnly || txt.length <= 8;
+        if (!isHidden) return;
+        if (txt && isTextItselfURL(txt, href)) return;
+        a.classList.add('wnflb-has-link-reveal');
+        var span = document.createElement('span');
+        span.className = 'wnflb-link-reveal';
+        span.setAttribute('data-href', href);
+        var link = document.createElement('a');
+        link.href = href;
+        link.textContent = href;
+        link.target = '_blank';
+        link.rel = 'noopener noreferrer';
+        span.appendChild(link);
+        var btn = document.createElement('button');
+        btn.type = 'button';
+        btn.textContent = '复制';
+        btn.addEventListener('click', function (e) {
+            e.preventDefault();
+            e.stopPropagation();
+            copyText(href, btn);
+        });
+        span.appendChild(btn);
+        if (a.parentNode) a.parentNode.insertBefore(span, a.nextSibling);
+    }
+
+    function scanHiddenLinks(area) {
+        area.querySelectorAll('a').forEach(function (a) {
+            try {
+                if (a.closest('.wnflb-decrypt-box, .wnflb-link-reveal, script, style')) return;
+                if (a.closest('.quote, blockquote, .sign')) return;
+                // 列表页标题、站内导航不在帖子正文里，这里只处理正文链接；
+                // 已读标题 a.xst 本身也不在这里出现
+                if (a.classList.contains('xst')) return;
+                revealHiddenLink(a);
+            } catch (e) {}
+        });
+    }
+
+    function scanImgResources(area) {
+        // 藏在图片里的：图片 alt/title 里写着链接/磁力，或
+        // 图片本身就是可点链接（<a><img></a>，上面已处理）。
+        // 二维码图片目前解不了，等找到实例帖子再补。
+        area.querySelectorAll('img').forEach(function (img) {
+            try {
+                if (img.closest('.wnflb-decrypt-box, .quote, blockquote, .sign')) return;
+                var alt = (img.getAttribute('alt') || '') + ' ' + (img.getAttribute('title') || '');
+                var info = findResourceInText(alt.trim());
+                if (!info) return;
+                var scope = img.closest ? (img.closest('td.t_f, .pcb, div.t_f') || img.parentElement) : img.parentElement;
+                if (scope && !alreadyShown(scope, info.text)) {
+                    var box = createDecryptBox(info.text, info);
+                    if (img.parentNode) img.parentNode.insertBefore(box, img.nextSibling);
+                }
+            } catch (e) {}
+        });
+    }
+
+    function scanHidden() {
+        var roots = document.querySelectorAll('td.t_f, .pcb, div.t_f');
+        var areas = roots.length ? Array.prototype.slice.call(roots) : [];
+        areas.forEach(function (area) {
+            scanHiddenText(area);
+            scanHiddenLinks(area);
+            scanImgResources(area);
+        });
+    }
+
     function scanAll() {
         scanRead();
         scanDecrypt();
+        scanHidden();
     }
 
     // ---------------- 启动 ----------------
