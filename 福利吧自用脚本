@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         福利吧自用脚本
 // @namespace    http://tampermonkey.net/
-// @version      1.0
-// @description  福利吧自用：1) 已读标题变灰+删除线（置顶红标题也生效，刷新不丢）；2) 自动解密百家姓加密的链接/磁力，解密结果蓝色显示在加密内容下方，带复制按钮，40位磁力自动补前缀。
+// @version      1.1
+// @description  福利吧自用：1) 已读标题变灰+删除线（置顶红标题也生效，刷新不丢）；2) 自动解密百家姓加密的链接/磁力/ed2k，解密结果蓝色显示在加密内容下方，带复制按钮，40位磁力自动补前缀。
 // @author       Muse
 // @match        https://www.wnflb2023.com/forum-*.html
 // @match        https://www.wnflb2023.com/forum.php?mod=forumdisplay*
@@ -225,9 +225,14 @@
         return out;
     }
 
-    // 只认两种解密结果，其他一律不显示，避免把正常中文误当加密：
+    // 只认三种解密结果，其他一律不显示，避免把正常中文误当加密：
     //  1) 40 位十六进制 -> 磁力，自动补 magnet:?xt=urn:btih:
     //  2) http(s):// 开头的链接，或 www./域名.后缀/路径 形式的链接 -> 自动补 https:// 并做成超链接
+    //  3) ed2k://|file|文件名|大小|32位哈希|/ 形式的 ed2k 链接
+    //     （v1.0 漏了这一种：这帖里两条 ed2k 全是这种格式。
+    //     必须整条结构完整才认，引用里被截断的半截
+    //     ed2k://|file|www.98T.la%40 和 36 位的磁力残串
+    //     都不认，否则点进去也是坏链。）
     // strict=true（按文本节点扫描时）：链接必须带 .域名后缀，
     // 没协议的还要求 www. 开头或至少两个点。否则被 <br> 从中间
     // 劈开的半截串（如后半截 "mple.com/xyz"、前半截
@@ -244,6 +249,11 @@
         if (/^https?:\/\/[a-z0-9-]+(\.[a-z0-9-]+)+([/?#]\S*)?$/i.test(decoded) &&
             /\.[a-z]{2,}(\/|$|\?|#)/i.test(decoded)) {
             return { kind: 'link', text: decoded, href: decoded };
+        }
+        // ed2k：ed2k://|file|文件名|大小(数字)|32位哈希|/
+        // 文件名里是 %20、%E6 这类转义，不含 | 和空白，所以用 [^|]+ 兜住
+        if (/^ed2k:\/\/\|file\|[^|\s]+\|\d+\|[0-9a-fA-F]{32}\|\/$/i.test(decoded)) {
+            return { kind: 'ed2k', text: decoded, href: decoded };
         }
         // 没写协议的链接，如 www.xxx.com/s/abc、pan.baidu.com/s/xxx
         var dots = (decoded.match(/\./g) || []).length;
@@ -313,7 +323,7 @@
 
         var label = document.createElement('span');
         label.className = 'wnflb-decrypt-label';
-        label.textContent = info.kind === 'magnet' ? '解密（磁力）：' : '解密：';
+        label.textContent = info.kind === 'magnet' ? '解密（磁力）：' : info.kind === 'ed2k' ? '解密（ed2k）：' : '解密：';
         box.appendChild(label);
 
         var link = document.createElement('a');
