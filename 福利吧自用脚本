@@ -58,6 +58,19 @@
     //  - v1.5 修订版：只有“查看”，不要下载功能，弹窗里
     //    没有“下载到 aria2”按钮，底下只有一个“复制链接”。
     //    （第一版 v1.5 里有 aria2，已按要求整段删掉。）
+    //  - v1.5 第二次修订（卡顿修复，2026-12-07 实测反馈）：
+    //    点“查看”后页面卡、点 × 要等 5 秒以上才关。
+    //    原因：① whatslink.info 是 Cloudflare 节点，国内
+    //    访问经常要好几秒甚至超时，弹窗长时间停在
+    //    “正在查询…”，背景又锁住了，看着像整页冻住；
+    //    ② 弹窗插入、图片插入都会触发 MutationObserver
+    //    做一次全页重扫（getComputedStyle 很费主线程），
+    //    点按要排队等扫描跑完才执行。改法：弹窗打开期间
+    //    暂停后台扫描（关了再补扫一次），平时也只对帖子区/
+    //    列表区的变化才重扫；请求加 8 秒超时，超时给重试；
+    //    打开就先显示链接本身（ed2k 直接显示文件名），
+    //    不用等接口；截图加 decoding="async"；× 加触摸
+    //    快速关闭。
     // 功能三：白色隐藏文字揭示（v1.3 合并，原“白色隐藏文字”脚本）
     //  - 帖子里 <font color="#ffffff"> 这类白字、同色字、极小字，
     //    在浅色背景上根本看不见，改成红底白字直接显出来。
@@ -206,6 +219,8 @@
             '#wnflb-preview-modal .wnflb-pv-foot{display:flex;gap:10px;padding:0 16px 16px;}' +
             '#wnflb-preview-modal .wnflb-pv-copy{flex:1 1 auto;padding:10px 16px;border:none;border-radius:8px;' +
             'background:#2a2a3a;color:#fff;font-size:15px;cursor:pointer;text-align:center;}' +
+            '#wnflb-preview-modal .wnflb-pv-retry{margin-top:10px;padding:8px 16px;border:none;border-radius:8px;' +
+            'background:#2a2a3a;color:#fff;font-size:14px;cursor:pointer;}' +
             // 论坛是深色主题时，解密框也换成深底浅蓝字，别刺眼
             'html.darking .wnflb-decrypt-box{background:#12283f;border-color:#2a4a6b;color:#7db8ff;}' +
             'html.darking .wnflb-decrypt-box .wnflb-decrypt-label,' +
@@ -478,6 +493,9 @@
 
     // ---------------- 磁力 / ed2k 预览弹窗 ----------------
     var previewCache = {};
+    // 弹窗打开期间，后台的整页扫描会暂停（见 startObserver），
+    // 不然扫描占着主线程，弹窗里的点按（比如 ×）要排队等很久
+    var previewOpen = false;
 
     function formatSize(bytes) {
         var n = Number(bytes) || 0;
@@ -491,9 +509,14 @@
 
     function closeLinkPreview() {
         var overlay = document.getElementById('wnflb-preview-overlay');
-        if (overlay && overlay.parentNode) overlay.parentNode.removeChild(overlay);
+        if (!overlay) return;
+        if (overlay.parentNode) overlay.parentNode.removeChild(overlay);
+        previewOpen = false;
         try { document.body.style.overflow = ''; } catch (e) {}
         document.removeEventListener('keydown', onPreviewKeydown, true);
+        // 弹窗期间暂停了后台扫描，关掉后补扫一次，把期间
+        // 页面里新加载出来的内容处理掉
+        setTimeout(scanAll, 50);
     }
 
     function onPreviewKeydown(e) {
@@ -502,6 +525,7 @@
 
     function openLinkPreview(linkText, kind) {
         closeLinkPreview();
+        previewOpen = true;
         var isEd2k = kind === 'ed2k';
         var overlay = document.createElement('div');
         overlay.id = 'wnflb-preview-overlay';
@@ -519,14 +543,18 @@
         closeBtn.textContent = '×';
         closeBtn.setAttribute('aria-label', '关闭');
         closeBtn.addEventListener('click', closeLinkPreview);
+        // iOS 上 click 要等手势合成，触摸一落下就关，体感更快；
+        // closeLinkPreview 是幂等的，重复触发也没事
+        closeBtn.addEventListener('touchstart', function (e) { e.preventDefault(); closeLinkPreview(); }, { passive: false });
         head.appendChild(title);
         head.appendChild(closeBtn);
         modal.appendChild(head);
 
         var body = document.createElement('div');
         body.className = 'wnflb-pv-body';
-        body.textContent = '正在查询 whatslink.info…';
         modal.appendChild(body);
+        // 先把能立刻知道的显示出来，不用等接口回来才有东西看
+        renderPreviewPlaceholder(body, linkText, kind);
 
         var foot = document.createElement('div');
         foot.className = 'wnflb-pv-foot';
@@ -549,19 +577,96 @@
         // 先显示缓存，点第二次不用重新请求
         var cached = previewCache[linkText];
         if (cached) { renderPreview(body, cached, linkText); return; }
+        fetchPreview(linkText, body, kind);
+    }
+
+    // ed2k 链接里自带文件名（ed2k://|file|名字|大小|hash|/），
+    // 磁力只知道 hash；先显示这个，等接口回来再换成真名
+    function displayNameFor(linkText, kind) {
+        if (kind === 'ed2k') {
+            var m = linkText.match(/^ed2k:\/\/\|file\|([^|\s]+)\|/i);
+            if (m) { try { return decodeURIComponent(m[1]); } catch (e) { return m[1]; } }
+            return linkText;
+        }
+        var h = linkText.match(/urn:btih:([0-9a-fA-F]{32,40})/i);
+        return h ? ('磁力链接 ' + h[1].toLowerCase()) : linkText;
+    }
+
+    function renderPreviewPlaceholder(body, linkText, kind) {
+        body.textContent = '';
+        var info = document.createElement('div');
+        info.className = 'wnflb-pv-info';
+        var name = document.createElement('div');
+        name.className = 'wnflb-pv-name';
+        name.textContent = displayNameFor(linkText, kind);
+        info.appendChild(name);
+        var meta = document.createElement('div');
+        meta.className = 'wnflb-pv-meta';
+        meta.textContent = '正在查询 whatslink.info…';
+        info.appendChild(meta);
+        body.appendChild(info);
+        var note = document.createElement('div');
+        note.className = 'wnflb-pv-empty';
+        note.style.marginTop = '10px';
+        note.textContent = 'whatslink.info 在国内访问有时比较慢，8 秒没回来的话这里会提示，可以直接点右上角 × 关掉。';
+        body.appendChild(note);
+    }
+
+    function showPreviewError(body, linkText, kind, timedOut) {
+        body.textContent = '';
+        var info = document.createElement('div');
+        info.className = 'wnflb-pv-info';
+        var name = document.createElement('div');
+        name.className = 'wnflb-pv-name';
+        name.textContent = displayNameFor(linkText, kind);
+        info.appendChild(name);
+        var meta = document.createElement('div');
+        meta.className = 'wnflb-pv-meta';
+        meta.textContent = timedOut
+            ? '查询超时（8 秒没回应）：whatslink.info 在你那边访问较慢，可以点下面“重新查询”再试一次，或直接关掉弹窗。'
+            : '查询失败：网络错误或 whatslink.info 暂时不可用。链接本身不受影响，仍可复制。';
+        info.appendChild(meta);
+        body.appendChild(info);
+        var retry = document.createElement('button');
+        retry.type = 'button';
+        retry.className = 'wnflb-pv-retry';
+        retry.textContent = '重新查询';
+        retry.addEventListener('click', function () {
+            renderPreviewPlaceholder(body, linkText, kind);
+            fetchPreview(linkText, body, kind);
+        });
+        body.appendChild(retry);
+    }
+
+    // 带 8 秒超时的查询：接口慢也不让弹窗无限转圈；
+    // 超时或网络失败都给“重新查询”按钮，不用关了重进
+    function fetchPreview(linkText, body, kind) {
         var apiUrl = 'https://whatslink.info/api/v1/link?url=' + encodeURIComponent(linkText);
-        fetch(apiUrl).then(function (r) { return r.json(); }).then(function (data) {
-            previewCache[linkText] = data;
+        var done = false;
+        var controller = (typeof AbortController !== 'undefined') ? new AbortController() : null;
+        var timer = setTimeout(function () {
+            if (done) return;
+            done = true;
+            if (controller) { try { controller.abort(); } catch (e) {} }
             // 用户可能已经关了弹窗，没挂在页面上就不渲染
             if (!document.getElementById('wnflb-preview-overlay')) return;
-            renderPreview(body, data, linkText);
-        }).catch(function () {
+            showPreviewError(body, linkText, kind, true);
+        }, 8000);
+        var opts = controller ? { signal: controller.signal } : {};
+        fetch(apiUrl, opts).then(function (r) { return r.json(); }).then(function (data) {
+            if (done) return;
+            done = true;
+            clearTimeout(timer);
+            previewCache[linkText] = data;
             if (!document.getElementById('wnflb-preview-overlay')) return;
-            body.textContent = '';
-            var err = document.createElement('div');
-            err.className = 'wnflb-pv-empty';
-            err.textContent = '查询失败：网络错误或 whatslink.info 暂时不可用，稍后再点“查看”试试。链接本身不受影响，仍可复制。';
-            body.appendChild(err);
+            renderPreview(body, data, linkText);
+        }).catch(function (err) {
+            // 超时已经处理过一次了，别重复显示
+            if (done) return;
+            done = true;
+            clearTimeout(timer);
+            if (!document.getElementById('wnflb-preview-overlay')) return;
+            showPreviewError(body, linkText, kind, err && err.name === 'AbortError');
         });
     }
 
@@ -596,6 +701,7 @@
         if (shots.length) {
             var main = document.createElement('img');
             main.className = 'wnflb-pv-main';
+            main.setAttribute('decoding', 'async');
             main.src = shots[0].screenshot;
             main.alt = '预览截图';
             shotsBox.appendChild(main);
@@ -603,6 +709,7 @@
             thumbs.className = 'wnflb-pv-thumbs';
             shots.forEach(function (s, idx) {
                 var th = document.createElement('img');
+                th.setAttribute('decoding', 'async');
                 th.src = s.screenshot;
                 th.alt = '截图 ' + (idx + 1);
                 th.loading = 'lazy';
@@ -959,6 +1066,8 @@
     }
 
     function scanAll() {
+        // 弹窗打开期间不扫描：关窗口的点按不能排队等扫描
+        if (previewOpen) return;
         scanRead();
         scanDecrypt();
         scanHidden();
@@ -966,9 +1075,33 @@
 
     // ---------------- 启动 ----------------
     var debounceTimer = null;
+
+    function isInPostArea(node) {
+        if (!node || !node.closest) return false;
+        return !!node.closest('td.t_f, .pcb, div.t_f, .message, #threadlist, #postlist');
+    }
+
     function startObserver() {
         if (window.__wnflbReadObserver) return;
-        var observer = new MutationObserver(function () {
+        var observer = new MutationObserver(function (mutations) {
+            // 弹窗打开期间不扫描：扫描占主线程，弹窗里的
+            // 点按（×、复制、缩略图）要排队等扫描跑完才执行，
+            // 这就是关窗口要等好几秒的原因之一
+            if (previewOpen) return;
+            // 只对帖子区 / 列表区的变化才重扫：广告、头图、
+            // 弹窗自己的增删都不用触发整页扫描
+            var relevant = false;
+            for (var i = 0; i < mutations.length; i++) {
+                var m = mutations[i];
+                if (isInPostArea(m.target)) { relevant = true; break; }
+                for (var j = 0; j < m.addedNodes.length; j++) {
+                    var n = m.addedNodes[j];
+                    if (n.nodeType !== 1) continue;
+                    if (isInPostArea(n) || (n.querySelector && n.querySelector('td.t_f, .pcb, div.t_f, .message, a.xst'))) { relevant = true; break; }
+                }
+                if (relevant) break;
+            }
+            if (!relevant) return;
             clearTimeout(debounceTimer);
             debounceTimer = setTimeout(scanAll, 150);
         });
