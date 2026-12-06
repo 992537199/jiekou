@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         福利吧自用脚本
 // @namespace    http://tampermonkey.net/
-// @version      1.1
-// @description  福利吧自用：1) 已读标题变灰+删除线（置顶红标题也生效，刷新不丢）；2) 自动解密百家姓加密的链接/磁力/ed2k，解密结果蓝色显示在加密内容下方，带复制按钮，40位磁力自动补前缀。
+// @version      1.2
+// @description  福利吧自用：1) 已读标题变灰+删除线（置顶红标题也生效，刷新不丢）；2) 自动解密百家姓加密的链接/磁力/ed2k，解密结果蓝色显示在加密内容下方，带复制按钮，40位磁力自动补前缀；引用（.quote / blockquote）里的内容不解密。
 // @author       Muse
 // @match        https://www.wnflb2023.com/forum-*.html
 // @match        https://www.wnflb2023.com/forum.php?mod=forumdisplay*
@@ -382,6 +382,16 @@
         }
     }
 
+    // 引用里的内容不解密：Discuz 引用是
+    // <div class="quote"><blockquote>…原文…</blockquote></div>，
+    // 原文在它自己的楼层已经解过一次了，引用里再解一次
+    // 只是重复占地方。签名同理也不解。
+    function isInQuoteOrSign(node) {
+        var p = node.parentElement;
+        if (!p || !p.closest) return false;
+        return !!p.closest('.quote, blockquote, .sign');
+    }
+
     function scanDecrypt() {
         var roots = document.querySelectorAll('td.t_f, .pcb, div.t_f');
         var scanRoots = roots.length ? Array.prototype.slice.call(roots) : [document.body];
@@ -395,6 +405,7 @@
                     var p = node.parentElement;
                     if (!p) return NodeFilter.FILTER_REJECT;
                     if (p.closest && p.closest('.wnflb-decrypt-box, script, style')) return NodeFilter.FILTER_REJECT;
+                    if (isInQuoteOrSign(node)) return NodeFilter.FILTER_REJECT;
                     return NodeFilter.FILTER_ACCEPT;
                 }
             });
@@ -418,7 +429,18 @@
         //    连续串。把帖子正文去空白后整体再找一遍，框追加在正文末尾。
         //    只在帖子正文里做，避免列表页把多个标题拼起来误判。
         postRoots.forEach(function (root) {
-            var stripped = (root.textContent || '').replace(/\s+/g, '');
+            // 兜底扫描也要排除引用：只拼引用之外的文本节点，
+            // 否则引用里的整条 ed2k/磁力会在正文末尾再出一个框。
+            var parts = [];
+            var w2 = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
+                acceptNode: function (node) {
+                    if (isInQuoteOrSign(node)) return NodeFilter.FILTER_REJECT;
+                    return NodeFilter.FILTER_ACCEPT;
+                }
+            });
+            var tn;
+            while ((tn = w2.nextNode())) parts.push(tn.nodeValue || '');
+            var stripped = parts.join('').replace(/\s+/g, '');
             var m;
             RUN_RE.lastIndex = 0;
             while ((m = RUN_RE.exec(stripped)) !== null) {
