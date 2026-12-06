@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         福利吧自用脚本
 // @namespace    http://tampermonkey.net/
-// @version      1.6
+// @version      1.7
 // @description  福利吧自用：1) 已读标题变灰+删除线；2) 百家姓自动解密链接/磁力/ed2k/%编码中文文字，蓝色显示+复制，磁力/ed2k 可点“查看”弹窗预览文件名、大小、截图；3) 白色/同色/极小字隐藏文字揭示为红底白字；4) 藏在文字/标点/表情/图片里的链接显出真实地址+复制；引用里的内容不处理。
 // @author       Muse
 // @match        https://www.wnflb2023.com/forum-*.html
@@ -84,6 +84,19 @@
     //    重扫只处理新出现的元素（主题变了按主题重算）；
     //    ③ 打开页面时本来扫两遍，第二遍只在旧版 GM 标记
     //    真迁移进来时才扫，平时只扫一遍。
+    //  - v1.5 第四次修订（弹层开关，2026-12-07 对照 ScriptCat
+    //    9175 号脚本“磁力链接自动识别与资源预览”）：
+    //    那个脚本开关弹层不卡，做法是：弹层只建一次，开关只
+    //    是改 hidden，从不删 DOM、从不动 body 的 overflow，
+    //    每次打开换一个请求号，关掉后回来的旧请求直接扔掉。
+    //    我们原来每次打开都新建一整套 DOM、关掉再整棵删掉，
+    //    还来回改 body overflow，iOS 上每改一次都要把整页
+    //    重新排版一次。改法：① 弹层常驻，只建一次，开关只
+    //    改 display；② 再也不碰 body.style.overflow，背景
+    //    滚动改由遮罩的 touch-action:none + 弹窗的
+    //    overscroll-behavior:contain 来挡；③ 请求号机制，
+    //    关掉或打开新磁力时旧请求回来直接扔。样子不变，
+    //    还是你截图里那个深色大弹窗。
     // 功能三：白色隐藏文字揭示（v1.3 合并，原“白色隐藏文字”脚本）
     //  - 帖子里 <font color="#ffffff"> 这类白字、同色字、极小字，
     //    在浅色背景上根本看不见，改成红底白字直接显出来。
@@ -210,8 +223,8 @@
             '.wnflb-decrypt-box button.wnflb-view-btn:disabled{opacity:.6;}' +
             // 磁力/ed2k 预览弹窗：按截图做的深色弹窗
             '#wnflb-preview-overlay{position:fixed;inset:0;z-index:999999;display:flex;align-items:center;justify-content:center;' +
-            'background:rgba(0,0,0,.6);padding:12px;box-sizing:border-box;}' +
-            '#wnflb-preview-modal{width:100%;max-width:560px;max-height:88vh;overflow-y:auto;-webkit-overflow-scrolling:touch;' +
+            'background:rgba(0,0,0,.6);padding:12px;box-sizing:border-box;touch-action:none;}' +
+            '#wnflb-preview-modal{width:100%;max-width:560px;max-height:88vh;overflow-y:auto;-webkit-overflow-scrolling:touch;overscroll-behavior:contain;' +
             'background:#232336;border-radius:14px;color:#fff;box-sizing:border-box;' +
             'box-shadow:0 12px 40px rgba(0,0,0,.5);font-size:15px;line-height:1.6;}' +
             '#wnflb-preview-modal .wnflb-pv-head{display:flex;align-items:center;justify-content:space-between;' +
@@ -507,6 +520,13 @@
     }
 
     // ---------------- 磁力 / ed2k 预览弹窗 ----------------
+    // 开关手法学的 ScriptCat 上 9175 号脚本（磁力链接自动识别与资源预览）：
+    // 它弹层开关不卡，关键就两点——① 弹层只建一次，开关只是改 hidden，
+    // 从不删 DOM、从不动 body 的 overflow；② 每次打开都换一个请求号，
+    // 关掉后回来的旧请求直接扔掉。我们原来每次打开都新建一整套 DOM、
+    // 关掉再整棵删掉，还来回改 body overflow，iOS 上每改一次都要把
+    // 整页重新排版一次，重帖子页上这就是几秒的卡顿。样子保持你截图
+    // 里那个深色大弹窗不变，只改开关的手法。
     var previewCache = {};
     // 弹窗打开期间，后台的整页扫描会暂停（见 startObserver），
     // 不然扫描占着主线程，弹窗里的点按（比如 ×）要排队等很久
@@ -514,6 +534,14 @@
     // 弹窗开着的时候页面里有变化（比如新楼层加载出来），
     // 记下来，关窗口后再补扫一次；没变化就不扫，关闭就是瞬间的
     var pendingScan = false;
+    // 常驻弹层：只建一次，开关只改 display，从不删节点
+    var previewOverlay = null;
+    var previewBody = null;
+    var previewTitle = null;
+    var previewCurrentLink = '';
+    // 请求号：每次打开 / 重试都 +1，关掉也 +1；回来的旧请求
+    // 号对不上就直接扔，不会把上一个磁力的结果画到这一个里
+    var previewReqId = 0;
 
     function formatSize(bytes) {
         var n = Number(bytes) || 0;
@@ -525,32 +553,13 @@
         return (i === 0 ? v : v.toFixed(2)) + ' ' + units[i];
     }
 
-    function closeLinkPreview() {
-        var overlay = document.getElementById('wnflb-preview-overlay');
-        if (!overlay) return;
-        if (overlay.parentNode) overlay.parentNode.removeChild(overlay);
-        previewOpen = false;
-        try { document.body.style.overflow = ''; } catch (e) {}
-        document.removeEventListener('keydown', onPreviewKeydown, true);
-        // 弹窗开着时页面没变化就不补扫，关闭就是瞬间的；
-        // 真有变化（比如新楼层加载出来）才在 300ms 后补扫一次，
-        // 让关闭的动画和表情先恢复
-        if (pendingScan) {
-            pendingScan = false;
-            setTimeout(scanAll, 300);
-        }
-    }
-
-    function onPreviewKeydown(e) {
-        if (e.key === 'Escape') closeLinkPreview();
-    }
-
-    function openLinkPreview(linkText, kind) {
-        closeLinkPreview();
-        previewOpen = true;
-        var isEd2k = kind === 'ed2k';
+    // 只建一次：遮罩 + 深色弹窗 + 标题/×/内容区/复制按钮，
+    // 事件也只绑一次；开关只改 display，不碰 body、不删 DOM
+    function ensurePreviewModal() {
+        if (previewOverlay) return;
         var overlay = document.createElement('div');
         overlay.id = 'wnflb-preview-overlay';
+        overlay.style.display = 'none';
         var modal = document.createElement('div');
         modal.id = 'wnflb-preview-modal';
         modal.setAttribute('role', 'dialog');
@@ -558,7 +567,6 @@
         var head = document.createElement('div');
         head.className = 'wnflb-pv-head';
         var title = document.createElement('span');
-        title.textContent = isEd2k ? 'ed2k 链接预览' : '磁力链接预览';
         var closeBtn = document.createElement('button');
         closeBtn.type = 'button';
         closeBtn.className = 'wnflb-pv-close';
@@ -575,8 +583,6 @@
         var body = document.createElement('div');
         body.className = 'wnflb-pv-body';
         modal.appendChild(body);
-        // 先把能立刻知道的显示出来，不用等接口回来才有东西看
-        renderPreviewPlaceholder(body, linkText, kind);
 
         var foot = document.createElement('div');
         foot.className = 'wnflb-pv-foot';
@@ -584,7 +590,7 @@
         copyBtn.type = 'button';
         copyBtn.className = 'wnflb-pv-copy';
         copyBtn.textContent = '复制链接';
-        copyBtn.addEventListener('click', function () { copyText(linkText, copyBtn); });
+        copyBtn.addEventListener('click', function () { copyText(previewCurrentLink, copyBtn); });
         foot.appendChild(copyBtn);
         modal.appendChild(foot);
 
@@ -592,14 +598,46 @@
         overlay.addEventListener('click', function (e) {
             if (e.target === overlay) closeLinkPreview();
         });
-        document.addEventListener('keydown', onPreviewKeydown, true);
         document.body.appendChild(overlay);
-        try { document.body.style.overflow = 'hidden'; } catch (e) {}
+        document.addEventListener('keydown', onPreviewKeydown, true);
+
+        previewOverlay = overlay;
+        previewBody = body;
+        previewTitle = title;
+    }
+
+    function closeLinkPreview() {
+        if (!previewOpen) return;
+        previewOpen = false;
+        previewReqId++;
+        if (previewOverlay) previewOverlay.style.display = 'none';
+        // 弹窗开着时页面没变化就不补扫，关闭就是瞬间的；
+        // 真有变化（比如新楼层加载出来）才在 300ms 后补扫一次，
+        // 让关闭的动画和表情先恢复
+        if (pendingScan) {
+            pendingScan = false;
+            setTimeout(scanAll, 300);
+        }
+    }
+
+    function onPreviewKeydown(e) {
+        if (e.key === 'Escape') closeLinkPreview();
+    }
+
+    function openLinkPreview(linkText, kind) {
+        ensurePreviewModal();
+        previewOpen = true;
+        previewCurrentLink = linkText;
+        var myId = ++previewReqId;
+        previewTitle.textContent = kind === 'ed2k' ? 'ed2k 链接预览' : '磁力链接预览';
+        // 先把能立刻知道的显示出来，不用等接口回来才有东西看
+        renderPreviewPlaceholder(previewBody, linkText, kind);
+        previewOverlay.style.display = 'flex';
 
         // 先显示缓存，点第二次不用重新请求
         var cached = previewCache[linkText];
-        if (cached) { renderPreview(body, cached, linkText); return; }
-        fetchPreview(linkText, body, kind);
+        if (cached) { renderPreview(previewBody, cached, linkText); return; }
+        fetchPreview(linkText, previewBody, kind, myId);
     }
 
     // ed2k 链接里自带文件名（ed2k://|file|名字|大小|hash|/），
@@ -634,7 +672,7 @@
         body.appendChild(note);
     }
 
-    function showPreviewError(body, linkText, kind, timedOut) {
+    function showPreviewError(body, linkText, kind, timedOut, myId) {
         body.textContent = '';
         var info = document.createElement('div');
         info.className = 'wnflb-pv-info';
@@ -654,15 +692,16 @@
         retry.className = 'wnflb-pv-retry';
         retry.textContent = '重新查询';
         retry.addEventListener('click', function () {
+            var newId = ++previewReqId;
             renderPreviewPlaceholder(body, linkText, kind);
-            fetchPreview(linkText, body, kind);
+            fetchPreview(linkText, body, kind, newId);
         });
         body.appendChild(retry);
     }
 
     // 带 8 秒超时的查询：接口慢也不让弹窗无限转圈；
     // 超时或网络失败都给“重新查询”按钮，不用关了重进
-    function fetchPreview(linkText, body, kind) {
+    function fetchPreview(linkText, body, kind, myId) {
         var apiUrl = 'https://whatslink.info/api/v1/link?url=' + encodeURIComponent(linkText);
         var done = false;
         var controller = (typeof AbortController !== 'undefined') ? new AbortController() : null;
@@ -670,9 +709,9 @@
             if (done) return;
             done = true;
             if (controller) { try { controller.abort(); } catch (e) {} }
-            // 用户可能已经关了弹窗，没挂在页面上就不渲染
-            if (!document.getElementById('wnflb-preview-overlay')) return;
-            showPreviewError(body, linkText, kind, true);
+            // 弹窗已经关了，或者已经是另一个请求，旧结果直接扔掉
+            if (myId !== previewReqId || !previewOpen) return;
+            showPreviewError(body, linkText, kind, true, myId);
         }, 8000);
         var opts = controller ? { signal: controller.signal } : {};
         fetch(apiUrl, opts).then(function (r) { return r.json(); }).then(function (data) {
@@ -680,15 +719,15 @@
             done = true;
             clearTimeout(timer);
             previewCache[linkText] = data;
-            if (!document.getElementById('wnflb-preview-overlay')) return;
+            if (myId !== previewReqId || !previewOpen) return;
             renderPreview(body, data, linkText);
         }).catch(function (err) {
             // 超时已经处理过一次了，别重复显示
             if (done) return;
             done = true;
             clearTimeout(timer);
-            if (!document.getElementById('wnflb-preview-overlay')) return;
-            showPreviewError(body, linkText, kind, err && err.name === 'AbortError');
+            if (myId !== previewReqId || !previewOpen) return;
+            showPreviewError(body, linkText, kind, err && err.name === 'AbortError', myId);
         });
     }
 
