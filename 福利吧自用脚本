@@ -1,0 +1,460 @@
+// ==UserScript==
+// @name         福利吧自用脚本
+// @namespace    http://tampermonkey.net/
+// @version      1.0
+// @description  福利吧自用：1) 已读标题变灰+删除线（置顶红标题也生效，刷新不丢）；2) 自动解密百家姓加密的链接/磁力，解密结果蓝色显示在加密内容下方，带复制按钮，40位磁力自动补前缀。
+// @author       Muse
+// @match        https://www.wnflb2023.com/forum-*.html
+// @match        https://www.wnflb2023.com/forum.php?mod=forumdisplay*
+// @match        https://www.wnflb2023.com/forum.php?mod=viewthread*
+// @match        https://www.wnflb2023.com/thread-*.html
+// @match        https://wnflb2023.com/forum-*.html
+// @match        https://wnflb2023.com/forum.php?mod=forumdisplay*
+// @match        https://wnflb2023.com/forum.php?mod=viewthread*
+// @match        https://wnflb2023.com/thread-*.html
+// @match        https://*.wnflb2023.com/forum-*.html
+// @match        https://*.wnflb2023.com/forum.php?mod=forumdisplay*
+// @match        https://*.wnflb2023.com/forum.php?mod=viewthread*
+// @match        https://*.wnflb2023.com/thread-*.html
+// @grant        GM_getValue
+// @run-at       document-idle
+// ==/UserScript==
+
+(function () {
+    'use strict';
+
+    // ==================================================================
+    // 功能一：已读标记（沿用上一版 v1.0 的修复）
+    //  - 置顶帖是 stickthread_xxx，不是 normalthread_xxx，原脚本
+    //    漏了它，所以红色置顶标题不变灰；现直接扫所有 a.xst。
+    //  - 不用 GM_setValue，改用 localStorage 同步写盘，刷新不丢。
+    // 功能二：百家姓自动解密（新增）
+    //  - 加密串是一串连续的百家姓，如：
+    //    秦魏魏曹金竺姚姚戚戚戚薛戚张杨吕卫孙赵孙李薛蒋孔施
+    //    -> https://www.wnflb2023.com
+    //  - 只认解密后确实是链接或 40 位磁力的串，普通中文里
+    //    零星出现的姓氏不会误触发。
+    // ==================================================================
+
+    // ---------------- 已读标记：存储 ----------------
+    var LS_KEY = 'wnflb_read_tids_v1';
+    var GM_PREFIX = 'read_post_';
+    var EXPIRE_MS = 180 * 24 * 3600 * 1000;
+    var MAX_KEEP = 3000;
+    var readMap = {};
+    var memoryOnly = false;
+
+    function load() {
+        readMap = {};
+        try {
+            var raw = localStorage.getItem(LS_KEY);
+            if (!raw) return;
+            var obj = JSON.parse(raw);
+            if (!obj || typeof obj !== 'object') return;
+            var now = Date.now();
+            Object.keys(obj).forEach(function (tid) {
+                var ts = Number(obj[tid]) || 0;
+                if (ts && now - ts < EXPIRE_MS) readMap[tid] = ts;
+            });
+        } catch (e) { memoryOnly = true; }
+    }
+
+    function save() {
+        if (memoryOnly) return;
+        try {
+            var tids = Object.keys(readMap);
+            if (tids.length > MAX_KEEP) {
+                tids.sort(function (a, b) { return readMap[a] - readMap[b]; });
+                tids.slice(0, tids.length - MAX_KEEP).forEach(function (t) { delete readMap[t]; });
+            }
+            localStorage.setItem(LS_KEY, JSON.stringify(readMap));
+        } catch (e) {
+            try {
+                var keys = Object.keys(readMap);
+                keys.sort(function (a, b) { return readMap[a] - readMap[b]; });
+                keys.slice(0, Math.ceil(keys.length / 2)).forEach(function (t) { delete readMap[t]; });
+                localStorage.setItem(LS_KEY, JSON.stringify(readMap));
+            } catch (e2) { memoryOnly = true; }
+        }
+    }
+
+    function isRead(tid) { return !!readMap[tid]; }
+
+    function getTid(link) {
+        if (!link) return null;
+        var row = link.closest('tbody[id^="normalthread_"], tbody[id^="stickthread_"]');
+        if (row && row.id) {
+            var m = row.id.match(/^(?:normalthread|stickthread)_(\d+)$/);
+            if (m) return m[1];
+        }
+        var href = link.getAttribute('href') || '';
+        var hm = href.match(/(?:[?&]tid=|thread-)(\d+)/);
+        if (hm) return hm[1];
+        var row2 = link.closest('tbody[id]');
+        if (row2 && row2.id) {
+            var m2 = row2.id.match(/(\d+)/);
+            if (m2) return m2[1];
+        }
+        return null;
+    }
+
+    function migrateFromGM() {
+        try {
+            if (typeof GM_getValue !== 'function') return;
+            if (Object.keys(readMap).length > 0) return;
+            var changed = false;
+            document.querySelectorAll('a.xst').forEach(function (link) {
+                var tid = getTid(link);
+                if (!tid || readMap[tid]) return;
+                var v;
+                try { v = GM_getValue(GM_PREFIX + tid, false); } catch (e) { return; }
+                if (v && typeof v.then === 'function') {
+                    v.then(function (val) {
+                        if (val) { readMap[tid] = Date.now(); save(); scanRead(); }
+                    }).catch(function () {});
+                    return;
+                }
+                if (v === true) { readMap[tid] = Date.now(); changed = true; }
+            });
+            if (changed) save();
+        } catch (e) { /* 迁移失败不影响主流程 */ }
+    }
+
+    // ---------------- 已读标记：样式与扫描 ----------------
+    function injectCSS() {
+        if (document.getElementById('wnflb-read-style')) return;
+        var style = document.createElement('style');
+        style.id = 'wnflb-read-style';
+        style.textContent =
+            'a.xst.wnflb-read{color:#999 !important;text-decoration:line-through !important;}' +
+            'a.xst.wnflb-read *{color:#999 !important;text-decoration:line-through !important;}' +
+            // 解密框：蓝色显示
+            '.wnflb-decrypt-box{display:flex;flex-wrap:wrap;align-items:center;gap:8px;' +
+            'margin:8px 0;padding:8px 10px;background:#e8f2ff;border:1px solid #bcd8ff;' +
+            'border-left:3px solid #1a73e8;border-radius:6px;color:#0b57d0;' +
+            'font-size:14px;line-height:1.6;word-break:break-all;overflow-wrap:anywhere;}' +
+            '.wnflb-decrypt-box .wnflb-decrypt-label{flex:0 0 auto;font-weight:bold;color:#0b57d0;white-space:nowrap;}' +
+            '.wnflb-decrypt-box a.wnflb-decrypt-link{flex:1 1 auto;min-width:0;color:#0b57d0 !important;' +
+            'text-decoration:underline;word-break:break-all;overflow-wrap:anywhere;}' +
+            '.wnflb-decrypt-box button.wnflb-copy-btn{flex:0 0 auto;padding:3px 12px;border:none;border-radius:4px;' +
+            'background:#1a73e8;color:#fff;font-size:13px;line-height:1.6;cursor:pointer;white-space:nowrap;}' +
+            '.wnflb-decrypt-box button.wnflb-copy-btn:active{opacity:.8;}' +
+            // 论坛是深色主题时，解密框也换成深底浅蓝字，别刺眼
+            'html.darking .wnflb-decrypt-box{background:#12283f;border-color:#2a4a6b;color:#7db8ff;}' +
+            'html.darking .wnflb-decrypt-box .wnflb-decrypt-label,' +
+            'html.darking .wnflb-decrypt-box a.wnflb-decrypt-link{color:#7db8ff !important;}';
+        (document.head || document.documentElement).appendChild(style);
+    }
+
+    function markLink(link) {
+        if (!link) return;
+        if (!link.classList.contains('wnflb-read')) link.classList.add('wnflb-read');
+        applyInline(link);
+    }
+
+    function applyInline(link) {
+        try {
+            link.style.setProperty('color', '#999', 'important');
+            link.style.setProperty('text-decoration', 'line-through', 'important');
+            link.querySelectorAll('*').forEach(function (el) {
+                el.style.setProperty('color', '#999', 'important');
+                el.style.setProperty('text-decoration', 'line-through', 'important');
+                if (el.tagName === 'FONT') el.removeAttribute('color');
+            });
+        } catch (e) { /* 旧 WebKit 忽略即可，class 的 !important 已生效 */ }
+    }
+
+    function markAsRead(tid, link) {
+        if (!tid) return;
+        readMap[tid] = Date.now();
+        save();
+        if (link) markLink(link);
+    }
+
+    function scanRead() {
+        document.querySelectorAll('a.xst').forEach(function (link) {
+            var tid = getTid(link);
+            if (tid && isRead(tid)) markLink(link);
+        });
+    }
+
+    function onTitlePointerDown(e) {
+        var link = e.target && e.target.closest ? e.target.closest('a.xst') : null;
+        if (!link) return;
+        var tid = getTid(link);
+        if (tid) markAsRead(tid, link);
+    }
+
+    function bindOnce() {
+        if (window.__wnflbReadInstalled) return;
+        window.__wnflbReadInstalled = true;
+        document.addEventListener('click', onTitlePointerDown, true);
+        document.addEventListener('auxclick', onTitlePointerDown, true);
+        document.addEventListener('contextmenu', onTitlePointerDown, true);
+        window.addEventListener('storage', function (e) {
+            if (e.key === LS_KEY) { load(); scanRead(); }
+        });
+    }
+
+    // ---------------- 百家姓解密 ----------------
+    // 你给的对照表原样照搬。注意赖和卜都对应 |，解密时没影响，
+    // 只是反向编码会有两个写法，解密只认姓 -> 字符，所以没问题。
+    var BAIJIA = {
+        '赵': '0', '钱': '1', '孙': '2', '李': '3', '周': '4', '吴': '5', '郑': '6', '王': '7', '冯': '8', '陈': '9',
+        '褚': 'a', '卫': 'b', '蒋': 'c', '沈': 'd', '韩': 'e', '杨': 'f', '朱': 'g', '秦': 'h', '尤': 'i', '许': 'j',
+        '何': 'k', '吕': 'l', '施': 'm', '张': 'n', '孔': 'o', '曹': 'p', '严': 'q', '华': 'r', '金': 's', '魏': 't',
+        '陶': 'u', '姜': 'v', '戚': 'w', '谢': 'x', '邹': 'y', '喻': 'z',
+        '福': 'A', '水': 'B', '窦': 'C', '章': 'D', '云': 'E', '苏': 'F', '潘': 'G', '葛': 'H', '奚': 'I', '范': 'J',
+        '彭': 'K', '郎': 'L', '鲁': 'M', '韦': 'N', '昌': 'O', '马': 'P', '苗': 'Q', '凤': 'R', '花': 'S', '方': 'T',
+        '俞': 'U', '任': 'V', '袁': 'W', '柳': 'X', '唐': 'Y', '罗': 'Z',
+        '薛': '.', '伍': '-', '余': '_', '米': '+', '贝': '=', '姚': '/', '孟': '?', '顾': '#', '尹': '%',
+        '江': '&', '钟': '*', '竺': ':', '赖': '|', '卜': '|'
+    };
+    var BAIJIA_CHARS = Object.keys(BAIJIA).join('');
+    // 连续 12 个以上百家姓才当候选：磁力是 40 个，链接例是 25 个，
+    // 短于 12 的“赵钱孙李”这种普通人名串直接排除。
+    var RUN_RE = new RegExp('[' + BAIJIA_CHARS + ']{12,}', 'g');
+
+    function decodeBaijia(enc) {
+        var out = '';
+        for (var i = 0; i < enc.length; i++) {
+            var c = BAIJIA[enc[i]];
+            if (c === undefined) return null;
+            out += c;
+        }
+        return out;
+    }
+
+    // 只认两种解密结果，其他一律不显示，避免把正常中文误当加密：
+    //  1) 40 位十六进制 -> 磁力，自动补 magnet:?xt=urn:btih:
+    //  2) http(s):// 开头的链接，或 www./域名.后缀/路径 形式的链接 -> 自动补 https:// 并做成超链接
+    // strict=true（按文本节点扫描时）：链接必须带 .域名后缀，
+    // 没协议的还要求 www. 开头或至少两个点。否则被 <br> 从中间
+    // 劈开的半截串（如后半截 "mple.com/xyz"、前半截
+    // "https://exa"）也会被当成一条链接，出现假框。
+    // strict=false（整段正文去空白后兜底时）：整串就是完整
+    // 加密串，放宽到一个点即可，如 example.com/abc。
+    function classifyDecoded(decoded, strict) {
+        if (!decoded) return null;
+        decoded = decoded.trim();
+        if (/^[0-9a-fA-F]{40}$/.test(decoded)) {
+            var magnet = 'magnet:?xt=urn:btih:' + decoded;
+            return { kind: 'magnet', text: magnet, href: magnet };
+        }
+        if (/^https?:\/\/[a-z0-9-]+(\.[a-z0-9-]+)+([/?#]\S*)?$/i.test(decoded) &&
+            /\.[a-z]{2,}(\/|$|\?|#)/i.test(decoded)) {
+            return { kind: 'link', text: decoded, href: decoded };
+        }
+        // 没写协议的链接，如 www.xxx.com/s/abc、pan.baidu.com/s/xxx
+        var dots = (decoded.match(/\./g) || []).length;
+        if (/^(www\.)?[a-z0-9-]+(\.[a-z0-9-]+)+(\/\S*)?$/i.test(decoded) &&
+            decoded.length >= 8 && /\.[a-z]{2,}(\/|$)/i.test(decoded) &&
+            (!strict || decoded.indexOf('www.') === 0 || dots >= 2)) {
+            return { kind: 'link', text: 'https://' + decoded, href: 'https://' + decoded };
+        }
+        return null;
+    }
+
+    // 加密串被 <br> 从中间劈成两个文本节点时，半截串不要单独
+    // 解密（否则出假框），交给整段兜底扫描处理完整串。
+    var SURNAME_END_RE = new RegExp('[' + BAIJIA_CHARS + ']$');
+    var SURNAME_START_RE = new RegExp('^[' + BAIJIA_CHARS + ']');
+    function isSplitFragment(textNode, start, end) {
+        var val = textNode.nodeValue || '';
+        if (start === 0) {
+            var prev = textNode.previousSibling;
+            if (prev && prev.nodeType === 1 && prev.tagName === 'BR') prev = prev.previousSibling;
+            if (prev && prev.nodeType === 3 && SURNAME_END_RE.test(prev.nodeValue || '')) return true;
+        }
+        if (end === val.length) {
+            var next = textNode.nextSibling;
+            if (next && next.nodeType === 1 && next.tagName === 'BR') next = next.nextSibling;
+            if (next && next.nodeType === 3 && SURNAME_START_RE.test(next.nodeValue || '')) return true;
+        }
+        return false;
+    }
+
+    function copyText(text, btn) {
+        function done() {
+            if (!btn) return;
+            var old = btn.textContent;
+            btn.textContent = '已复制';
+            setTimeout(function () { btn.textContent = old; }, 1500);
+        }
+        function fallback() {
+            try {
+                var ta = document.createElement('textarea');
+                ta.value = text;
+                ta.style.position = 'fixed';
+                ta.style.opacity = '0';
+                document.body.appendChild(ta);
+                ta.focus();
+                ta.select();
+                // iOS Safari 上 setSelectionRange 更稳
+                try { ta.setSelectionRange(0, text.length); } catch (e) {}
+                var ok = document.execCommand('copy');
+                document.body.removeChild(ta);
+                if (ok) done();
+            } catch (e) { /* 复制失败就保持原按钮，不报错打扰浏览 */ }
+        }
+        // iOS Safari 要求在点击手势里调用，按钮点击正好满足
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+            navigator.clipboard.writeText(text).then(done).catch(fallback);
+        } else {
+            fallback();
+        }
+    }
+
+    function createDecryptBox(enc, info) {
+        var box = document.createElement('div');
+        box.className = 'wnflb-decrypt-box';
+        box.setAttribute('data-enc', enc);
+        box.setAttribute('data-kind', info.kind);
+
+        var label = document.createElement('span');
+        label.className = 'wnflb-decrypt-label';
+        label.textContent = info.kind === 'magnet' ? '解密（磁力）：' : '解密：';
+        box.appendChild(label);
+
+        var link = document.createElement('a');
+        link.className = 'wnflb-decrypt-link';
+        link.href = info.href;
+        link.textContent = info.text;
+        link.target = '_blank';
+        link.rel = 'noopener noreferrer';
+        box.appendChild(link);
+
+        var btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'wnflb-copy-btn';
+        btn.textContent = '复制';
+        btn.addEventListener('click', function (e) {
+            e.preventDefault();
+            e.stopPropagation();
+            copyText(info.text, btn);
+        });
+        box.appendChild(btn);
+        return box;
+    }
+
+    // 这个加密串是否已经在同一容器里显示过解密框
+    function alreadyShown(container, enc) {
+        if (!container || !container.querySelector) return false;
+        return !!container.querySelector('.wnflb-decrypt-box[data-enc="' + enc.replace(/"/g, '') + '"]');
+    }
+
+    // 找到加密文字所在的块级锚点，解密框插到它下面；
+    // 如果锚点就是帖子正文容器本身，就直接插在文字节点后面。
+    var INLINE_TAGS = { SPAN: 1, FONT: 1, B: 1, I: 1, EM: 1, STRONG: 1, U: 1, A: 1, CODE: 1, SMALL: 1 };
+    function insertBox(textNode, enc, info) {
+        var parent = textNode.parentElement;
+        if (!parent) return;
+        // 同一容器去重：防止 MutationObserver 反复扫描时重复插框
+        var scope = parent.closest ? (parent.closest('td.t_f, .pcb, div.t_f') || parent) : parent;
+        if (alreadyShown(scope, enc)) return;
+        var box = createDecryptBox(enc, info);
+
+        var anchor = parent;
+        while (anchor && INLINE_TAGS[anchor.tagName] && anchor.parentElement) anchor = anchor.parentElement;
+        if (!anchor) return;
+        var isPostBody = anchor.classList && (anchor.classList.contains('t_f') || anchor.classList.contains('pcb'));
+        if (isPostBody || anchor === document.body) {
+            parent.insertBefore(box, textNode.nextSibling);
+        } else if (anchor.parentNode) {
+            // 同一锚点下多个解密框按出现顺序排：插到上一个解密框后面
+            var last = anchor;
+            var sib = anchor.nextSibling;
+            while (sib && sib.nodeType === 1 && sib.classList && sib.classList.contains('wnflb-decrypt-box')) {
+                last = sib;
+                sib = sib.nextSibling;
+            }
+            anchor.parentNode.insertBefore(box, last.nextSibling);
+        }
+    }
+
+    function scanDecrypt() {
+        var roots = document.querySelectorAll('td.t_f, .pcb, div.t_f');
+        var scanRoots = roots.length ? Array.prototype.slice.call(roots) : [document.body];
+        var postRoots = roots.length ? Array.prototype.slice.call(roots) : [];
+
+        // 1) 精确位置：按文本节点找连续加密串，框插在它下方
+        scanRoots.forEach(function (root) {
+            var walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
+                acceptNode: function (node) {
+                    if (!node.nodeValue || node.nodeValue.length < 12) return NodeFilter.FILTER_REJECT;
+                    var p = node.parentElement;
+                    if (!p) return NodeFilter.FILTER_REJECT;
+                    if (p.closest && p.closest('.wnflb-decrypt-box, script, style')) return NodeFilter.FILTER_REJECT;
+                    return NodeFilter.FILTER_ACCEPT;
+                }
+            });
+            var nodes = [];
+            var n;
+            while ((n = walker.nextNode())) nodes.push(n);
+            nodes.forEach(function (textNode) {
+                var value = textNode.nodeValue;
+                var m;
+                RUN_RE.lastIndex = 0;
+                while ((m = RUN_RE.exec(value)) !== null) {
+                    var enc = m[0];
+                    if (isSplitFragment(textNode, m.index, m.index + enc.length)) continue;
+                    var info = classifyDecoded(decodeBaijia(enc), true);
+                    if (info) insertBox(textNode, enc, info);
+                }
+            });
+        });
+
+        // 2) 兜底：加密串被空格/换行/<br>拆成几段时，文本节点里凑不够
+        //    连续串。把帖子正文去空白后整体再找一遍，框追加在正文末尾。
+        //    只在帖子正文里做，避免列表页把多个标题拼起来误判。
+        postRoots.forEach(function (root) {
+            var stripped = (root.textContent || '').replace(/\s+/g, '');
+            var m;
+            RUN_RE.lastIndex = 0;
+            while ((m = RUN_RE.exec(stripped)) !== null) {
+                var enc = m[0];
+                if (alreadyShown(root, enc)) continue;
+                var info = classifyDecoded(decodeBaijia(enc), false);
+                if (info) root.appendChild(createDecryptBox(enc, info));
+            }
+        });
+    }
+
+    function scanAll() {
+        scanRead();
+        scanDecrypt();
+    }
+
+    // ---------------- 启动 ----------------
+    var debounceTimer = null;
+    function startObserver() {
+        if (window.__wnflbReadObserver) return;
+        var observer = new MutationObserver(function () {
+            clearTimeout(debounceTimer);
+            debounceTimer = setTimeout(scanAll, 150);
+        });
+        observer.observe(document.documentElement, { childList: true, subtree: true });
+        window.__wnflbReadObserver = observer;
+    }
+
+    function init() {
+        injectCSS();
+        load();
+        scanAll();
+        migrateFromGM();
+        scanAll();
+        bindOnce();
+        startObserver();
+    }
+
+    if (document.readyState === 'loading') {
+        document.addEventListener('DOMContentLoaded', init);
+    } else {
+        init();
+    }
+
+    window.addEventListener('pageshow', function () { load(); scanAll(); });
+    document.addEventListener('visibilitychange', function () {
+        if (!document.hidden) { load(); scanAll(); }
+    });
+})();
