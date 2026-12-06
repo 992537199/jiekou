@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         福利吧自用脚本
 // @namespace    http://tampermonkey.net/
-// @version      1.5
+// @version      1.6
 // @description  福利吧自用：1) 已读标题变灰+删除线；2) 百家姓自动解密链接/磁力/ed2k/%编码中文文字，蓝色显示+复制，磁力/ed2k 可点“查看”弹窗预览文件名、大小、截图；3) 白色/同色/极小字隐藏文字揭示为红底白字；4) 藏在文字/标点/表情/图片里的链接显出真实地址+复制；引用里的内容不处理。
 // @author       Muse
 // @match        https://www.wnflb2023.com/forum-*.html
@@ -71,6 +71,19 @@
     //    打开就先显示链接本身（ed2k 直接显示文件名），
     //    不用等接口；截图加 decoding="async"；× 加触摸
     //    快速关闭。
+    //  - v1.5 第三次修订（关闭卡顿，2026-12-07 实测反馈）：
+    //    点 × 关闭后表情 GIF 都不动了，还要等好几秒。
+    //    原因：上版关窗口时无条件做一次全页重扫（关后 50ms
+    //    的 setTimeout(scanAll)），重扫里对每个带颜色的标签
+    //    都调 getComputedStyle，帖子越重越慢，主线程一堵，
+    //    GIF 就冻住、点按也排队。手机旧是放大器（XS Max
+    //    的 A12 跑同样扫描比新机慢几倍），但根子是脚本在
+    //    不该扫的时候扫。改法：① 关窗口不再无条件重扫，
+    //    只有弹窗开着时页面真有变化才补扫一次（pendingScan）；
+    //    ② 白字检查加 WeakMap 缓存，一个元素只算一次颜色，
+    //    重扫只处理新出现的元素（主题变了按主题重算）；
+    //    ③ 打开页面时本来扫两遍，第二遍只在旧版 GM 标记
+    //    真迁移进来时才扫，平时只扫一遍。
     // 功能三：白色隐藏文字揭示（v1.3 合并，原“白色隐藏文字”脚本）
     //  - 帖子里 <font color="#ffffff"> 这类白字、同色字、极小字，
     //    在浅色背景上根本看不见，改成红底白字直接显出来。
@@ -152,8 +165,8 @@
 
     function migrateFromGM() {
         try {
-            if (typeof GM_getValue !== 'function') return;
-            if (Object.keys(readMap).length > 0) return;
+            if (typeof GM_getValue !== 'function') return false;
+            if (Object.keys(readMap).length > 0) return false;
             var changed = false;
             document.querySelectorAll('a.xst').forEach(function (link) {
                 var tid = getTid(link);
@@ -169,7 +182,9 @@
                 if (v === true) { readMap[tid] = Date.now(); changed = true; }
             });
             if (changed) save();
+            return changed;
         } catch (e) { /* 迁移失败不影响主流程 */ }
+        return false;
     }
 
     // ---------------- 已读标记：样式与扫描 ----------------
@@ -496,6 +511,9 @@
     // 弹窗打开期间，后台的整页扫描会暂停（见 startObserver），
     // 不然扫描占着主线程，弹窗里的点按（比如 ×）要排队等很久
     var previewOpen = false;
+    // 弹窗开着的时候页面里有变化（比如新楼层加载出来），
+    // 记下来，关窗口后再补扫一次；没变化就不扫，关闭就是瞬间的
+    var pendingScan = false;
 
     function formatSize(bytes) {
         var n = Number(bytes) || 0;
@@ -514,9 +532,13 @@
         previewOpen = false;
         try { document.body.style.overflow = ''; } catch (e) {}
         document.removeEventListener('keydown', onPreviewKeydown, true);
-        // 弹窗期间暂停了后台扫描，关掉后补扫一次，把期间
-        // 页面里新加载出来的内容处理掉
-        setTimeout(scanAll, 50);
+        // 弹窗开着时页面没变化就不补扫，关闭就是瞬间的；
+        // 真有变化（比如新楼层加载出来）才在 300ms 后补扫一次，
+        // 让关闭的动画和表情先恢复
+        if (pendingScan) {
+            pendingScan = false;
+            setTimeout(scanAll, 300);
+        }
     }
 
     function onPreviewKeydown(e) {
@@ -939,6 +961,16 @@
         }
     }
 
+    // 白字检查的结果缓存：一个元素算过一次就不再重复调
+    // getComputedStyle（这是全页扫描里最费主线程的一步，
+    // 帖子越重、带颜色的标签越多，重扫就越卡）。
+    // 主题变了要重算，所以按主题存；WeakMap 随元素回收，不泄漏。
+    var hiddenCheckCache = new WeakMap();
+    function themeKey() {
+        var h = document.documentElement;
+        return (h.classList.contains('darking') ? 'dark' : 'light') + '|' + (h.getAttribute('data-thememode') || '');
+    }
+
     function scanHiddenText(area) {
         var els = area.querySelectorAll('font, span, b, i, strong, em, u, s, p, div, a');
         els.forEach(function (el) {
@@ -946,6 +978,10 @@
                 if (el.closest('.wnflb-decrypt-box, .wnflb-hidden-revealed, .wnflb-link-reveal, script, style')) return;
                 if (el.closest('.quote, blockquote, .sign')) return;
                 if (!fontHasExplicitColor(el)) return;
+                // 算过的元素直接跳过：重扫只处理新出现的元素
+                var tk = themeKey();
+                var cached = hiddenCheckCache.get(el);
+                if (cached && cached.theme === tk) return;
                 var cs = getComputedStyle(el);
                 var color = cs.color;
                 var bg = cs.backgroundColor;
@@ -967,6 +1003,7 @@
                 // 极小字号 / 近乎透明 / 隐藏
                 else if (tinySize) needs = true;
                 else if (parseFloat(cs.opacity) < 0.3 || cs.visibility === 'hidden') needs = true;
+                hiddenCheckCache.set(el, { theme: tk, hidden: needs });
                 if (needs) revealHiddenText(el);
             } catch (e) {}
         });
@@ -1084,10 +1121,6 @@
     function startObserver() {
         if (window.__wnflbReadObserver) return;
         var observer = new MutationObserver(function (mutations) {
-            // 弹窗打开期间不扫描：扫描占主线程，弹窗里的
-            // 点按（×、复制、缩略图）要排队等扫描跑完才执行，
-            // 这就是关窗口要等好几秒的原因之一
-            if (previewOpen) return;
             // 只对帖子区 / 列表区的变化才重扫：广告、头图、
             // 弹窗自己的增删都不用触发整页扫描
             var relevant = false;
@@ -1102,6 +1135,10 @@
                 if (relevant) break;
             }
             if (!relevant) return;
+            // 弹窗打开期间不扫描：扫描占主线程，弹窗里的
+            // 点按（×、复制、缩略图）要排队等扫描跑完才执行；
+            // 只记一笔，关窗口时再决定要不要补扫
+            if (previewOpen) { pendingScan = true; return; }
             clearTimeout(debounceTimer);
             debounceTimer = setTimeout(scanAll, 150);
         });
@@ -1113,8 +1150,10 @@
         injectCSS();
         load();
         scanAll();
-        migrateFromGM();
-        scanAll();
+        // 第二遍只在旧版 GM 标记真迁移进来时才扫：
+        // iOS 上 GM 存的东西本来就留不住，平时这第二遍是白扫的，
+        // 重帖子页上等于白白多等一倍时间
+        if (migrateFromGM()) scanAll();
         bindOnce();
         startObserver();
     }
