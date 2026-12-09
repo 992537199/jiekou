@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         福利吧自用脚本
 // @namespace    http://tampermonkey.net/
-// @version      1.8
-// @description  福利吧自用：1) 已读标题变灰+删除线；2) 百家姓自动解密链接/磁力/ed2k/%编码中文文字，蓝色显示+复制，磁力/ed2k 可点“查看”弹窗预览文件名、大小、截图；3) 白色/同色/极小字隐藏文字揭示为红底白字；4) 藏在文字/标点/表情/图片里的链接显出真实地址+复制；引用里的内容不处理。脚本开头有 CONFIG 开关，可单独关掉任一功能。v1.8：预览弹窗在页面空闲时提前建好，首次点“查看”不再现建；截图分批加载，主图先出、缩略图随后补。
+// @version      1.9
+// @description  福利吧自用：1) 已读标题变灰+删除线；2) 百家姓自动解密链接/磁力/ed2k/%编码中文文字，蓝色显示+复制，磁力/ed2k 可点“查看”弹窗预览文件名、大小、截图；3) 白色/同色/极小字隐藏文字揭示为红底白字；4) 藏在文字/标点/表情/图片里的链接显出真实地址+复制；引用里的内容不处理。脚本开头有 CONFIG 开关，可单独关掉任一功能。v1.9：修重复解密（嵌套容器各出一个框、白字揭示把解密框文字又读一遍）和换行密文被合并成一行（整行纯密文逐行解密）。
 // @author       Muse
 // @match        https://www.wnflb2023.com/forum-*.html
 // @match        https://www.wnflb2023.com/forum.php?mod=forumdisplay*
@@ -129,6 +129,21 @@
     //    等主图加载完（或 1.5 秒后兜底）再补 src，避免接口回来
     //    瞬间 5 张图同时解码抢主线程；点某张缩略图就算它还没
     //    加载，也直接用闭包里的地址切主图。版本号升到 1.8。
+    //  - v1.9（重复解密 + 换行密文被合并，2026-12-09 实测
+    //    292138 帖）：两个问题其实是三处毛病。① 帖子正文
+    //    td.t_f 外面还套着一层 .pcb，两个容器都被当正文根
+    //    扫描，兜底解密在两个容器里各出一个框，内容一模
+    //    一样；改成只扫最内层容器。② 解密框插进了白字
+    //    <font> 里面，白字揭示时读 font 的文字把框里的
+    //    链接和“复制”按钮一起读了，又解出一个
+    //    “https://…/复制”的假框；改成框插在 font 外面，
+    //    揭示读字时也排除解密框，提取链接时遇汉字即停，
+    //    去重同时按加密串和解密结果比。③ 三行白字密文
+    //    （每行一个域名、都不到 12 字）被兜底扫描去空白
+    //    拼成一整串，解成合并的假域名；改成整行纯密文
+    //    逐行解密（短域名也认），兜底拼接只留给单行解
+    //    不出来、拼起来才是磁力/ed2k 的情况，且已逐行
+    //    解过的行不再参与拼接。版本号升到 1.9。
     // 功能三：白色隐藏文字揭示（v1.3 合并，原“白色隐藏文字”脚本）
     //  - 帖子里 <font color="#ffffff"> 这类白字、同色字、极小字，
     //    在浅色背景上根本看不见，改成红底白字直接显出来。
@@ -415,9 +430,12 @@
             return { kind: 'ed2k', text: decoded, href: decoded };
         }
         // 没写协议的链接，如 www.xxx.com/s/abc、pan.baidu.com/s/xxx
+        // 非严格模式下长度放宽到 6：整行纯密文逐行解密时，
+        // lmt.mom 这种 7 个字的短域名也要认（整行都是百家姓，
+        // 本身已经是很强的加密信号，不靠长度防误判）。
         var dots = (decoded.match(/\./g) || []).length;
         if (/^(www\.)?[a-z0-9-]+(\.[a-z0-9-]+)+(\/\S*)?$/i.test(decoded) &&
-            decoded.length >= 8 && /\.[a-z]{2,}(\/|$)/i.test(decoded) &&
+            decoded.length >= (strict ? 8 : 6) && /\.[a-z]{2,}(\/|$)/i.test(decoded) &&
             (!strict || decoded.indexOf('www.') === 0 || dots >= 2)) {
             return { kind: 'link', text: 'https://' + decoded, href: 'https://' + decoded };
         }
@@ -870,32 +888,73 @@
         return !!container.querySelector('.wnflb-decrypt-box[data-enc="' + enc.replace(/"/g, '') + '"]');
     }
 
+    // 同一解密结果是否已经显示过：不同路径（文本节点解密、
+    // 白字揭示、整段兜底）拿到的“加密串”不一样——有的记
+    // 密文、有的记解出来的链接，只比加密串会漏掉重复框，
+    // 所以再按框里显示的解密文字比一遍。
+    function alreadyShownText(container, text) {
+        if (!container || !container.querySelectorAll || !text) return false;
+        var links = container.querySelectorAll('.wnflb-decrypt-box .wnflb-decrypt-link');
+        for (var i = 0; i < links.length; i++) {
+            if (links[i].textContent === text) return true;
+        }
+        return false;
+    }
+
+    // 帖子正文容器：Discuz 结构是 .pcb 里套着 td.t_f，
+    // 两个都当正文根扫的话，同一段密文会在两个容器里各出
+    // 一个框（292138 帖的重复框就是这么来的）。只保留
+    // 最内层容器；没有内层时 .pcb 本身照样保留。
+    function postRootList() {
+        var roots = Array.prototype.slice.call(document.querySelectorAll('td.t_f, .pcb, div.t_f'));
+        return roots.filter(function (r) {
+            return !roots.some(function (o) { return o !== r && r.contains(o); });
+        });
+    }
+
     // 找到加密文字所在的块级锚点，解密框插到它下面；
-    // 如果锚点就是帖子正文容器本身，就直接插在文字节点后面。
+    // 密文在 <font>/<span> 这类行内标签里时，框插到行内
+    // 标签外面（之前插在 font 里面，白字揭示读 font 文字
+    // 时把框里的链接和“复制”一起读了，又解出假框）。
     var INLINE_TAGS = { SPAN: 1, FONT: 1, B: 1, I: 1, EM: 1, STRONG: 1, U: 1, A: 1, CODE: 1, SMALL: 1 };
+    // 把框插到 anchor 后面；同一锚点下多个框按出现顺序排，
+    // 插到上一个解密框后面
+    function insertBoxAfter(anchor, box) {
+        if (!anchor || !anchor.parentNode) return;
+        var last = anchor;
+        var sib = anchor.nextSibling;
+        while (sib && sib.nodeType === 1 && sib.classList && sib.classList.contains('wnflb-decrypt-box')) {
+            last = sib;
+            sib = sib.nextSibling;
+        }
+        anchor.parentNode.insertBefore(box, last.nextSibling);
+    }
     function insertBox(textNode, enc, info) {
         var parent = textNode.parentElement;
         if (!parent) return;
-        // 同一容器去重：防止 MutationObserver 反复扫描时重复插框
+        // 同一容器去重：防止 MutationObserver 反复扫描时重复插框；
+        // 加密串和解密结果都比，防不同路径各出一个
         var scope = parent.closest ? (parent.closest('td.t_f, .pcb, div.t_f') || parent) : parent;
-        if (alreadyShown(scope, enc)) return;
+        if (alreadyShown(scope, enc) || alreadyShownText(scope, info.text)) return;
         var box = createDecryptBox(enc, info);
 
         var anchor = parent;
-        while (anchor && INLINE_TAGS[anchor.tagName] && anchor.parentElement) anchor = anchor.parentElement;
+        var topInline = null;
+        while (anchor && INLINE_TAGS[anchor.tagName] && anchor.parentElement) {
+            topInline = anchor;
+            anchor = anchor.parentElement;
+        }
         if (!anchor) return;
         var isPostBody = anchor.classList && (anchor.classList.contains('t_f') || anchor.classList.contains('pcb'));
         if (isPostBody || anchor === document.body) {
-            parent.insertBefore(box, textNode.nextSibling);
-        } else if (anchor.parentNode) {
-            // 同一锚点下多个解密框按出现顺序排：插到上一个解密框后面
-            var last = anchor;
-            var sib = anchor.nextSibling;
-            while (sib && sib.nodeType === 1 && sib.classList && sib.classList.contains('wnflb-decrypt-box')) {
-                last = sib;
-                sib = sib.nextSibling;
+            if (topInline && topInline.parentNode === anchor) {
+                // 密文在行内标签里：框插到标签外面，不进标签
+                insertBoxAfter(topInline, box);
+            } else {
+                parent.insertBefore(box, textNode.nextSibling);
             }
-            anchor.parentNode.insertBefore(box, last.nextSibling);
+        } else {
+            insertBoxAfter(anchor, box);
         }
     }
 
@@ -909,10 +968,57 @@
         return !!p.closest('.quote, blockquote, .sign');
     }
 
+    // 整行纯密文逐行解密：发帖人把几个域名各写一行白字
+    // （每行一个、都不到 12 字）时，按文本节点扫凑不够
+    // 12 字、整段兜底又会把几行拼成一个假域名。按 <br>
+    // 和块级标签切行，整行（去空白后）全是百家姓且能解
+    // 出链接/磁力/ed2k/文字的，逐行出框。整行纯百家姓
+    // 本身就是很强的加密信号，所以短域名也认；普通中文
+    // 行里混着非百家姓字，不会误判。
+    var PURE_RUN_RE = new RegExp('^[' + BAIJIA_CHARS + ']{6,}$');
+    var BLOCK_TAGS = { DIV: 1, P: 1, TABLE: 1, TR: 1, TD: 1, UL: 1, OL: 1, LI: 1, BLOCKQUOTE: 1, PRE: 1, H1: 1, H2: 1, H3: 1, H4: 1 };
+    function scanDecryptLines(root) {
+        var segments = [];
+        var cur = { text: '', lastNode: null };
+        function flush() {
+            if (cur.text) segments.push(cur);
+            cur = { text: '', lastNode: null };
+        }
+        var walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, {
+            acceptNode: function (node) {
+                if (node.nodeType === 1) {
+                    if (node.closest && node.closest('.wnflb-decrypt-box, .wnflb-link-reveal, .quote, blockquote, .sign, script, style')) {
+                        return NodeFilter.FILTER_REJECT;
+                    }
+                    if (node.tagName === 'BR' || BLOCK_TAGS[node.tagName]) return NodeFilter.FILTER_ACCEPT;
+                    return NodeFilter.FILTER_SKIP;
+                }
+                if (isInQuoteOrSign(node)) return NodeFilter.FILTER_REJECT;
+                var p = node.parentElement;
+                if (p && p.closest && p.closest('.wnflb-decrypt-box, .wnflb-link-reveal, script, style')) return NodeFilter.FILTER_REJECT;
+                return NodeFilter.FILTER_ACCEPT;
+            }
+        });
+        var n;
+        while ((n = walker.nextNode())) {
+            if (n.nodeType === 1) { flush(); continue; }
+            cur.text += n.nodeValue || '';
+            cur.lastNode = n;
+        }
+        flush();
+        segments.forEach(function (seg) {
+            if (!seg.lastNode) return;
+            var stripped = seg.text.replace(/\s+/g, '');
+            if (!PURE_RUN_RE.test(stripped)) return;
+            var info = classifyDecoded(decodeBaijia(stripped), false);
+            if (info) insertBox(seg.lastNode, stripped, info);
+        });
+    }
+
     function scanDecrypt() {
-        var roots = document.querySelectorAll('td.t_f, .pcb, div.t_f');
-        var scanRoots = roots.length ? Array.prototype.slice.call(roots) : [document.body];
-        var postRoots = roots.length ? Array.prototype.slice.call(roots) : [];
+        var roots = postRootList();
+        var scanRoots = roots.length ? roots : [document.body];
+        var postRoots = roots;
 
         // 1) 精确位置：按文本节点找连续加密串，框插在它下方
         scanRoots.forEach(function (root) {
@@ -942,29 +1048,51 @@
             });
         });
 
-        // 2) 兜底：加密串被空格/换行/<br>拆成几段时，文本节点里凑不够
-        //    连续串。把帖子正文去空白后整体再找一遍，框追加在正文末尾。
-        //    只在帖子正文里做，避免列表页把多个标题拼起来误判。
+        // 2) 整行纯密文逐行解密（短域名每行一个的情况）
+        postRoots.forEach(function (root) { scanDecryptLines(root); });
+
+        // 3) 兜底：一条加密串被空格/换行/<br>从中间拆开时，
+        //    单行解不出来。把帖子正文去空白后整体再找一遍，
+        //    框追加在正文末尾。只在帖子正文里做，避免列表页
+        //    把多个标题拼起来误判。已经逐行解过的行不再参与
+        //    拼接（候选串里包含已显示框的密文就跳过），否则
+        //    几行各自的域名会被拼成一个假域名再出一个框。
         postRoots.forEach(function (root) {
-            // 兜底扫描也要排除引用：只拼引用之外的文本节点，
-            // 否则引用里的整条 ed2k/磁力会在正文末尾再出一个框。
+            // 兜底扫描也要排除引用和已插入的解密框：只拼
+            // 引用之外的正文文本，否则引用里的整条 ed2k/
+            // 磁力会在正文末尾再出一个框，框里的文字也会
+            // 被拼进候选串里捣乱。
             var parts = [];
             var w2 = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
                 acceptNode: function (node) {
                     if (isInQuoteOrSign(node)) return NodeFilter.FILTER_REJECT;
+                    var p = node.parentElement;
+                    if (p && p.closest && p.closest('.wnflb-decrypt-box, .wnflb-link-reveal, script, style')) return NodeFilter.FILTER_REJECT;
                     return NodeFilter.FILTER_ACCEPT;
                 }
             });
             var tn;
             while ((tn = w2.nextNode())) parts.push(tn.nodeValue || '');
             var stripped = parts.join('').replace(/\s+/g, '');
+            var shownEncs = [];
+            root.querySelectorAll('.wnflb-decrypt-box').forEach(function (b) {
+                var e = b.getAttribute('data-enc');
+                if (e) shownEncs.push(e);
+            });
             var m;
             RUN_RE.lastIndex = 0;
             while ((m = RUN_RE.exec(stripped)) !== null) {
                 var enc = m[0];
                 if (alreadyShown(root, enc)) continue;
+                var overlapsShown = shownEncs.some(function (e) {
+                    return e.length >= 6 && enc.indexOf(e) !== -1;
+                });
+                if (overlapsShown) continue;
                 var info = classifyDecoded(decodeBaijia(enc), false);
-                if (info) root.appendChild(createDecryptBox(enc, info));
+                if (info && !alreadyShownText(root, info.text)) {
+                    root.appendChild(createDecryptBox(enc, info));
+                    shownEncs.push(enc);
+                }
             }
         });
     }
@@ -1029,7 +1157,11 @@
 
     function findResourceInText(text) {
         if (!text) return null;
-        var m = text.match(/magnet:\?[^\s"'<>]+|ed2k:\/\/[^\s"'<>]+|https?:\/\/[^\s"'<>]+|\b[0-9a-fA-F]{40}\b/);
+        // https/magnet 提取遇汉字即停：链接后面紧挨着中文
+        // （如解密框里的“复制”按钮文字被拼进来）时，
+        // 不能把汉字一起吞进链接。ed2k 文件名可能带中文，
+        // 不做这个限制。
+        var m = text.match(/magnet:\?[^\s"'<>\u4e00-\u9fa5]+|ed2k:\/\/[^\s"'<>]+|https?:\/\/[^\s"'<>\u4e00-\u9fa5]+|\b[0-9a-fA-F]{40}\b/);
         if (m) return classifyDecoded(m[0].replace(/[.,;)\]]+$/, ''), false);
         // 白字里整段都是 % 编码中文的，上面那条正则抓不到，
         // 直接按整段文字分类，文字类的也能出框
@@ -1058,13 +1190,19 @@
                 try { if (isLightRGB(getComputedStyle(a).color)) a.style.setProperty('color', '#ffffff', 'important'); } catch (e) {}
             });
         } catch (e) {}
-        // 白字里翻出的如果是磁力/链接/ed2k，再出一个蓝色框+复制按钮
-        var fullText = (el.textContent || '').trim();
+        // 白字里翻出的如果是磁力/链接/ed2k，再出一个蓝色框+复制按钮。
+        // 读字时排除已插入的解密框/链接显形条：框里的链接和
+        // “复制”按钮文字被读进来，会再解出一个假框。
+        var textClone = el.cloneNode(true);
+        textClone.querySelectorAll('.wnflb-decrypt-box, .wnflb-link-reveal').forEach(function (x) {
+            if (x.parentNode) x.parentNode.removeChild(x);
+        });
+        var fullText = (textClone.textContent || '').trim();
         if (CONFIG.decrypt && fullText && fullText.length <= 500) {
             var info = findResourceInText(fullText);
             if (info) {
                 var scope = el.closest ? (el.closest('td.t_f, .pcb, div.t_f') || el.parentElement) : el.parentElement;
-                if (scope && !alreadyShown(scope, info.text)) {
+                if (scope && !alreadyShown(scope, info.text) && !alreadyShownText(scope, info.text)) {
                     var box = createDecryptBox(info.text, info);
                     if (el.parentNode) el.parentNode.insertBefore(box, el.nextSibling);
                 }
@@ -1195,7 +1333,7 @@
                 var info = findResourceInText(alt.trim());
                 if (!info || !CONFIG.decrypt) return;
                 var scope = img.closest ? (img.closest('td.t_f, .pcb, div.t_f') || img.parentElement) : img.parentElement;
-                if (scope && !alreadyShown(scope, info.text)) {
+                if (scope && !alreadyShown(scope, info.text) && !alreadyShownText(scope, info.text)) {
                     var box = createDecryptBox(info.text, info);
                     if (img.parentNode) img.parentNode.insertBefore(box, img.nextSibling);
                 }
@@ -1204,8 +1342,7 @@
     }
 
     function scanHidden() {
-        var roots = document.querySelectorAll('td.t_f, .pcb, div.t_f');
-        var areas = roots.length ? Array.prototype.slice.call(roots) : [];
+        var areas = postRootList();
         areas.forEach(function (area) {
             if (CONFIG.hiddenText) scanHiddenText(area);
             if (CONFIG.hiddenLink) { scanHiddenLinks(area); scanImgResources(area); }
