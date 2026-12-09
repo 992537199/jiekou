@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         福利吧自用脚本
 // @namespace    http://tampermonkey.net/
-// @version      1.7
-// @description  福利吧自用：1) 已读标题变灰+删除线；2) 百家姓自动解密链接/磁力/ed2k/%编码中文文字，蓝色显示+复制，磁力/ed2k 可点“查看”弹窗预览文件名、大小、截图；3) 白色/同色/极小字隐藏文字揭示为红底白字；4) 藏在文字/标点/表情/图片里的链接显出真实地址+复制；引用里的内容不处理。脚本开头有 CONFIG 开关，可单独关掉任一功能。
+// @version      1.8
+// @description  福利吧自用：1) 已读标题变灰+删除线；2) 百家姓自动解密链接/磁力/ed2k/%编码中文文字，蓝色显示+复制，磁力/ed2k 可点“查看”弹窗预览文件名、大小、截图；3) 白色/同色/极小字隐藏文字揭示为红底白字；4) 藏在文字/标点/表情/图片里的链接显出真实地址+复制；引用里的内容不处理。脚本开头有 CONFIG 开关，可单独关掉任一功能。v1.8：预览弹窗在页面空闲时提前建好，首次点“查看”不再现建；截图分批加载，主图先出、缩略图随后补。
 // @author       Muse
 // @match        https://www.wnflb2023.com/forum-*.html
 // @match        https://www.wnflb2023.com/forum.php?mod=forumdisplay*
@@ -119,6 +119,16 @@
     //    overscroll-behavior:contain 来挡；③ 请求号机制，
     //    关掉或打开新磁力时旧请求回来直接扔。样子不变，
     //    还是你截图里那个深色大弹窗。
+    //  - v1.8（首次打开仍有点卡，2026-12-07 实测反馈，先这样
+    //    之后再修）：首次点“查看”时才建弹层，建层 + 填占位 +
+    //    调接口 + 5 张截图同时加载全赶在一次点按里，A12 上就
+    //    感觉顿一下。改法：① 页面空闲时提前建好弹层（只在已有
+    //    查看按钮的帖子页、preview 开启时才建，列表页和没有
+    //    磁力的帖子不建），首次点击只剩改 display + 填占位；
+    //    ② 截图分批加载，主图先出，其余缩略图只记 data-src，
+    //    等主图加载完（或 1.5 秒后兜底）再补 src，避免接口回来
+    //    瞬间 5 张图同时解码抢主线程；点某张缩略图就算它还没
+    //    加载，也直接用闭包里的地址切主图。版本号升到 1.8。
     // 功能三：白色隐藏文字揭示（v1.3 合并，原“白色隐藏文字”脚本）
     //  - 帖子里 <font color="#ffffff"> 这类白字、同色字、极小字，
     //    在浅色背景上根本看不见，改成红底白字直接显出来。
@@ -575,6 +585,24 @@
         return (i === 0 ? v : v.toFixed(2)) + ' ' + units[i];
     }
 
+    // v1.8：页面空闲时提前建好弹层，别等到首次点“查看”才建。
+    // 只在已有查看按钮的页面才建（帖子页有磁力/ed2k 解密框时），
+    // 列表页、没有磁力的帖子不建，不白占一个隐藏节点；preview
+    // 关掉时也不建。建好后藏着（display:none），首次点击只剩
+    // 改 display + 填占位文案。建层本身不触发重扫：遮罩是直接
+    // 挂在 body 下的固定定位节点，observer 的帖子区判定会跳过它。
+    var previewWarmupScheduled = false;
+    function schedulePreviewWarmup() {
+        if (!CONFIG.preview || previewOverlay || previewWarmupScheduled) return;
+        if (!document.querySelector('button.wnflb-view-btn')) return;
+        previewWarmupScheduled = true;
+        var build = function () { try { ensurePreviewModal(); } catch (e) {} };
+        if (typeof window.requestIdleCallback === 'function') {
+            try { window.requestIdleCallback(build, { timeout: 2000 }); return; } catch (e) {}
+        }
+        setTimeout(build, 800);
+    }
+
     // 只建一次：遮罩 + 深色弹窗 + 标题/×/内容区/复制按钮，
     // 事件也只绑一次；开关只改 display，不碰 body、不删 DOM
     function ensurePreviewModal() {
@@ -791,14 +819,35 @@
             shotsBox.appendChild(main);
             var thumbs = document.createElement('div');
             thumbs.className = 'wnflb-pv-thumbs';
+            // v1.8：缩略图分批加载 —— 接口回来瞬间 5 张截图同时
+            // 下载 + 解码会抢主线程，弹窗刚打开就卡一下。主图先出，
+            // 其余缩略图只记 data-src，等主图加载完（或 1.5 秒后
+            // 兜底，主图失败也照样补）再补 src；点某张缩略图时
+            // 就算它还没加载，也直接用闭包里的地址切主图，并
+            // 顺手把它自己的 src 补上，不会点不动。
+            var deferredThumbs = [];
+            var thumbsLoaded = false;
+            var loadDeferredThumbs = function () {
+                if (thumbsLoaded) return;
+                thumbsLoaded = true;
+                deferredThumbs.forEach(function (th) {
+                    if (!th.getAttribute('src')) th.src = th.getAttribute('data-src');
+                });
+            };
+            if (typeof main.addEventListener === 'function') {
+                main.addEventListener('load', loadDeferredThumbs);
+                main.addEventListener('error', loadDeferredThumbs);
+            }
+            setTimeout(loadDeferredThumbs, 1500);
             shots.forEach(function (s, idx) {
                 var th = document.createElement('img');
                 th.setAttribute('decoding', 'async');
-                th.src = s.screenshot;
                 th.alt = '截图 ' + (idx + 1);
                 th.loading = 'lazy';
-                if (idx === 0) th.classList.add('wnflb-pv-sel');
+                if (idx === 0) { th.src = s.screenshot; th.classList.add('wnflb-pv-sel'); }
+                else { th.setAttribute('data-src', s.screenshot); deferredThumbs.push(th); }
                 th.addEventListener('click', function () {
+                    if (!th.getAttribute('src')) th.src = s.screenshot;
                     main.src = s.screenshot;
                     thumbs.querySelectorAll('img').forEach(function (im) { im.classList.remove('wnflb-pv-sel'); });
                     th.classList.add('wnflb-pv-sel');
@@ -1169,6 +1218,9 @@
         if (CONFIG.readMark) scanRead();
         if (CONFIG.decrypt) scanDecrypt();
         scanHidden();
+        // v1.8：解密框出来后（首次扫描、翻页补扫都在这里过），
+        // 页面空闲时提前把预览弹层建好，首次点“查看”不再现建
+        schedulePreviewWarmup();
     }
 
     // ---------------- 启动 ----------------
